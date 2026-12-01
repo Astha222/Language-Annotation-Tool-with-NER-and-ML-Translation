@@ -307,7 +307,7 @@ export default function HistoryScreen() {
               <Text style={styles.emptySubtitle}>
                 Go to the Annotate tab, enter text and analyze it. Your saved annotations will appear here.
               </Text>
-              <TouchableOpacity style={styles.refreshBtn} onPress={fetchAnnotations}>
+              <TouchableOpacity style={styles.emptyRefreshBtn} onPress={fetchAnnotations}>
                 <Text style={styles.refreshBtnText}>Refresh</Text>
               </TouchableOpacity>
             </View>
@@ -421,6 +421,14 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     alignItems: 'center',
     marginRight: 10,
+  },
+  emptyRefreshBtn: {
+    backgroundColor: '#1a73e8',
+    borderRadius: 10,
+    paddingVertical: 12,
+    paddingHorizontal: 28,
+    alignItems: 'center',
+    alignSelf: 'center',
   },
   refreshBtnText: {
     color: '#fff',
