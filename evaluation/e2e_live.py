@@ -4,8 +4,11 @@ Start the backend first, preferably against throw-away databases, then run this 
 
     # terminal 1 (backend folder)
     POSTGRES_URL=sqlite:///<scratch>/e2e.db MONGO_DB=annotationtool_e2e PRELOAD_MODELS=none python -m uvicorn main:app --port 8000
-    # terminal 2
-    python evaluation/e2e_live.py --base http://127.0.0.1:8000
+    # terminal 2 (new accounts can do nothing until the admin approves them, so the script needs the admin's login)
+    E2E_ADMIN_USERNAME=<admin> E2E_ADMIN_PASSWORD=<password> python evaluation/e2e_live.py --base http://127.0.0.1:8000
+
+The server needs ADMIN_USERNAME and ADMIN_PASSWORD. The script reads the admin's login only from these two environment variables, so that the
+password is not on the command line; over the internet use it only with https. It approves its own test user and deletes it at the end.
 
 What it does, through the real HTTP API: language list and statuses, register + login, language detection, entity recognition and
 translation for one sentence per language, save / list / export an annotation, and a full document job (upload, analyze, poll).
@@ -14,9 +17,11 @@ The sentences were written for this check (one per language, with names the mode
 """
 import argparse
 import json
+import os
 import sys
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import requests
 
@@ -55,6 +60,18 @@ def main():
     ap.add_argument("--json-out", help="write every response to this file")
     args = ap.parse_args()
     B, c, log = args.base.rstrip("/"), Check(), {}
+    admin_name, admin_password = os.environ.get("E2E_ADMIN_USERNAME", ""), os.environ.get("E2E_ADMIN_PASSWORD", "")
+    if not admin_name or not admin_password:
+        sys.exit("Set E2E_ADMIN_USERNAME and E2E_ADMIN_PASSWORD: the admin has to approve the test user.")
+    address = urlsplit(B)                           # the whole host name: "localhost.example.com" is not this computer
+    if address.scheme != "https" and not (address.scheme == "http" and address.hostname in ("127.0.0.1", "localhost")):
+        sys.exit("Refusing to send the admin's password over plain http. Use the https address.")
+    r = requests.post(f"{B}/api/auth/login", json={"username": admin_name, "password": admin_password}, timeout=30)
+    if not r.ok:
+        sys.exit(f"The admin login failed ({r.status_code}).")
+    admin = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    if requests.get(f"{B}/api/admin/overview", headers=admin, timeout=30).status_code != 200:
+        sys.exit("This account is not the admin (see ADMIN_USERNAME on the server).")
 
     r = requests.get(f"{B}/api/languages", timeout=30)
     langs = r.json()
@@ -67,9 +84,31 @@ def main():
     user = "e2e" + uuid.uuid4().hex[:8]
     r = requests.post(f"{B}/api/auth/register", json={"username": user, "email": f"{user}@example.com", "password": "password123"}, timeout=30)
     c.add("register", r.status_code == 201, str(r.status_code))
+    if r.status_code != 201:
+        sys.exit("The test user could not be created.")
+    user_url = f"{B}/api/admin/users/{r.json()['id']}"
+    try:
+        run_checks(args, B, c, log, user, user_url, admin)
+    finally:
+        gone = requests.delete(user_url, headers=admin, timeout=60)
+        c.add("delete the test user and its data", gone.ok, str(gone.status_code))
+
+    ok = sum(1 for _, k, _ in c.rows if k)
+    print(f"\n{ok}/{len(c.rows)} checks passed")
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump({"checks": c.rows, "log": log}, f, ensure_ascii=False, indent=1)
+
+
+def run_checks(args, B, c, log, user, user_url, admin):
     tok = requests.post(f"{B}/api/auth/login", json={"username": user, "password": "password123"}, timeout=30).json().get("access_token")
     H = {"Authorization": f"Bearer {tok}"}
     c.add("login", bool(tok))
+    r = requests.post(f"{B}/api/ner", json={"text": "Alice met Bob.", "lang": "en"}, headers=H, timeout=60)
+    c.add("a new account can do nothing yet", r.status_code == 403, str(r.status_code))
+    r = requests.patch(f"{user_url}/access", json={"access_policy": "annotator", "access_extras": ["documents.upload", "export.use"]},
+                       headers=admin, timeout=30)
+    c.add("the admin approves the account", r.ok, str(r.status_code))
 
     log["samples"] = []
     for lang, text, expected in SAMPLES:
@@ -125,12 +164,6 @@ def main():
               f"status {state.get('status')}; source {res.get('source_lang')}; {res.get('entity_total')} entities ({res.get('entity_unique')} unique); "
               f"engines {res.get('translation_engines')}; translation {str(res.get('translated_preview', ''))[:80]!r}; warnings {state.get('warnings')}; error {state.get('error')}")
         log["document_job"] = state
-
-    ok = sum(1 for _, k, _ in c.rows if k)
-    print(f"\n{ok}/{len(c.rows)} checks passed")
-    if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as f:
-            json.dump({"checks": c.rows, "log": log}, f, ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import {
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
+import AccessPicker, { AccessCatalog } from '../components/AccessPicker';
 
 type AdminTab = 'users' | 'requests' | 'logs' | 'annotations';
 
@@ -18,6 +19,8 @@ interface OverviewStats {
   rented_expiring_soon: number;
   rented_expired: number;
   rented_suspended: number;
+  rented_revoked: number;
+  accounts_waiting: number;
   revenue_paid: number;
   revenue_unpaid: number;
   pending_rent_requests: number;
@@ -46,6 +49,10 @@ interface AdminUser {
   rent_used_analyses: number;
   rent_used_chars: number;
   annotation_count: number;
+  access_policy: string;
+  access_policy_label: string;
+  access_extras: string[];
+  access_state: string;
   created_at: string | null;
 }
 
@@ -82,6 +89,7 @@ interface RentLog {
 
 const USER_FILTERS = [
   { key: 'all',      label: 'All' },
+  { key: 'pending',  label: 'Waiting for approval' },
   { key: 'active',   label: 'Active' },
   { key: 'disabled', label: 'Disabled' },
   { key: 'rented',   label: 'Rented IDs' },
@@ -122,8 +130,10 @@ export default function AdminScreen() {
   const [cPlan, setCPlan] = useState('Standard 30 Days');
   const [cAmount, setCAmount] = useState('499');
   const [cPaid, setCPaid] = useState(true);
-  const [cMaxAnalyses, setCMaxAnalyses] = useState('');
+  const [cMaxAnalyses, setCMaxAnalyses] = useState('100');
   const [cMaxChars, setCMaxChars] = useState('');
+  const [cPolicy, setCPolicy] = useState('');
+  const [cExtras, setCExtras] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
 
   // Grant / Renew Rent modal
@@ -136,6 +146,14 @@ export default function AdminScreen() {
   const [rMaxAnalyses, setRMaxAnalyses] = useState('');
   const [rMaxChars, setRMaxChars] = useState('');
   const [rResetUsage, setRResetUsage] = useState(false);
+  const [rPolicy, setRPolicy] = useState('');
+  const [rExtras, setRExtras] = useState<string[]>([]);
+
+  // Access policies (from the server) and the Approve / Access modal
+  const [catalog, setCatalog] = useState<AccessCatalog | null>(null);
+  const [accessTarget, setAccessTarget] = useState<AdminUser | null>(null);
+  const [aPolicy, setAPolicy] = useState('');
+  const [aExtras, setAExtras] = useState<string[]>([]);
 
   // Edit User modal
   const [editTarget, setEditTarget] = useState<AdminUser | null>(null);
@@ -152,6 +170,8 @@ export default function AdminScreen() {
   const [dMaxAnalyses, setDMaxAnalyses] = useState('');
   const [dMaxChars, setDMaxChars] = useState('');
   const [dNote, setDNote] = useState('');
+  const [dPolicy, setDPolicy] = useState('');
+  const [dExtras, setDExtras] = useState<string[]>([]);
 
   const showToast = (msg: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ msg, type });
@@ -191,6 +211,37 @@ export default function AdminScreen() {
 
   useEffect(() => { loadAll(); }, [loadAll]);
 
+  useEffect(() => {
+    axios.get(`${BACKEND_URL}/api/admin/access-policies`, authHeaders())
+      .then((r) => setCatalog(r.data))
+      .catch(() => showToast('Failed to load the access policies', 'error'));
+  }, [token]);
+
+  // ── Approve an account / change its access ────────────────
+  const openAccessModal = (u: AdminUser) => {
+    setAccessTarget(u);
+    setAPolicy(u.access_policy === 'none' ? '' : u.access_policy);
+    setAExtras(u.access_extras || []);
+  };
+
+  const handleSaveAccess = async () => {
+    if (!accessTarget) return;
+    if (!aPolicy) { showToast('Choose a policy first', 'error'); return; }
+    setSaving(true);
+    try {
+      await axios.patch(
+        `${BACKEND_URL}/api/admin/users/${accessTarget.id}/access`,
+        { access_policy: aPolicy, access_extras: aExtras },
+        authHeaders(),
+      );
+      setAccessTarget(null);
+      showToast(`Access updated for @${accessTarget.username}`, 'success');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Access update failed', 'error');
+    } finally { setSaving(false); }
+  };
+
   // ── Create User / Generate Rental ID ──────────────────────
   const handleCreateUser = async () => {
     if (!cUsername.trim()) { showToast('Username is required', 'error'); return; }
@@ -209,6 +260,8 @@ export default function AdminScreen() {
           rent_paid: cPaid,
           rent_max_analyses: cMaxAnalyses.trim() ? parseInt(cMaxAnalyses, 10) : null,
           rent_max_chars: cMaxChars.trim() ? parseInt(cMaxChars, 10) : null,
+          access_policy: cPolicy || 'none',
+          access_extras: cExtras,
         },
         authHeaders(),
       );
@@ -218,7 +271,7 @@ export default function AdminScreen() {
         plan: cIsRented ? `${cDays} Days Rental` : 'USER',
       });
       setShowCreateModal(false);
-      setCUsername(''); setCEmail(''); setCPassword('');
+      setCUsername(''); setCEmail(''); setCPassword(''); setCPolicy(''); setCExtras([]);
       showToast(cIsRented ? 'Rental ID generated!' : 'User created!', 'success');
       await loadAll();
     } catch (err: any) {
@@ -291,9 +344,11 @@ export default function AdminScreen() {
     setRPlan(u.rent_plan_name || 'Standard 30 Days');
     setRAmount(String(u.rent_amount ?? 499));
     setRPaid(u.is_rented ? u.rent_paid : true);
-    setRMaxAnalyses(u.rent_max_analyses ? String(u.rent_max_analyses) : '');
+    setRMaxAnalyses(u.rent_max_analyses ? String(u.rent_max_analyses) : '100');
     setRMaxChars(u.rent_max_chars ? String(u.rent_max_chars) : '');
     setRResetUsage(false);
+    setRPolicy(u.access_policy === 'none' ? '' : u.access_policy);
+    setRExtras(u.access_extras || []);
   };
 
   const handleSaveRent = async () => {
@@ -311,6 +366,7 @@ export default function AdminScreen() {
           rent_max_analyses: rMaxAnalyses.trim() ? parseInt(rMaxAnalyses, 10) : 0,
           rent_max_chars: rMaxChars.trim() ? parseInt(rMaxChars, 10) : 0,
           reset_usage: rResetUsage,
+          ...(rPolicy ? { access_policy: rPolicy, access_extras: rExtras } : {}),
         },
         authHeaders(),
       );
@@ -349,9 +405,11 @@ export default function AdminScreen() {
     setDDays(String(r.requested_days));
     setDAmount(String(r.offered_amount));
     setDPaid(true);
-    setDMaxAnalyses(r.requested_max_analyses ? String(r.requested_max_analyses) : '');
+    setDMaxAnalyses(r.requested_max_analyses ? String(r.requested_max_analyses) : '100');
     setDMaxChars(r.requested_max_chars ? String(r.requested_max_chars) : '');
     setDNote('');
+    setDPolicy('');
+    setDExtras([]);
   };
 
   const handleDecideSubmit = async () => {
@@ -368,6 +426,7 @@ export default function AdminScreen() {
           rent_max_analyses: dMaxAnalyses.trim() ? parseInt(dMaxAnalyses, 10) : 0,
           rent_max_chars: dMaxChars.trim() ? parseInt(dMaxChars, 10) : 0,
           admin_note: dNote.trim() || null,
+          ...(dPolicy ? { access_policy: dPolicy, access_extras: dExtras } : {}),
         },
         authHeaders(),
       );
@@ -409,13 +468,15 @@ export default function AdminScreen() {
             <View style={styles.kpiCard}>
               <Text style={styles.kpiLabel}>Users</Text>
               <Text style={styles.kpiValue}>{overview.total_users}</Text>
-              <Text style={styles.kpiSub}>{overview.active_users} active · {overview.disabled_users} disabled</Text>
+              <Text style={styles.kpiSub}>
+                {overview.accounts_waiting} waiting for approval · {overview.disabled_users} disabled
+              </Text>
             </View>
             <View style={styles.kpiCard}>
               <Text style={styles.kpiLabel}>Rented IDs</Text>
               <Text style={[styles.kpiValue, { color: '#7c3aed' }]}>{overview.rented_active}</Text>
               <Text style={styles.kpiSub}>
-                {overview.rented_expiring_soon} expiring ≤3d · {overview.rented_expired} expired
+                {overview.rented_expiring_soon} expiring ≤3d · {overview.rented_expired} expired · {overview.rented_revoked} revoked
               </Text>
             </View>
             <View style={styles.kpiCard}>
@@ -522,6 +583,14 @@ export default function AdminScreen() {
                                 {u.is_active ? 'ACTIVE' : 'DISABLED'}
                               </Text>
                             </View>
+                            {u.role !== 'admin' ? (
+                              <View style={[styles.badge, u.access_state === 'pending' ? styles.badgeAmber : styles.badgeViolet]}>
+                                <Text style={[styles.badgeText, u.access_state === 'pending' ? styles.textAmber : styles.textViolet]}>
+                                  {u.access_state === 'pending' ? 'WAITING FOR APPROVAL'
+                                    : `${u.access_policy_label}${u.access_extras.length ? ` +${u.access_extras.length}` : ''}`}
+                                </Text>
+                              </View>
+                            ) : null}
                             {u.is_rented ? (
                               <View style={[styles.badge, u.rent_status === 'active' ? (expiringSoon ? styles.badgeAmber : styles.badgeViolet) : styles.badgePink]}>
                                 <Text style={[styles.badgeText, u.rent_status === 'active' ? (expiringSoon ? styles.textAmber : styles.textViolet) : styles.textPink]}>
@@ -552,6 +621,13 @@ export default function AdminScreen() {
 
                     <View style={styles.actionRow}>
                       {u.role !== 'admin' ? (
+                        <TouchableOpacity style={u.access_state === 'pending' ? styles.actGreen : styles.actGhost} onPress={() => openAccessModal(u)}>
+                          <Text style={u.access_state === 'pending' ? styles.actGreenText : styles.actGhostText}>
+                            {u.access_state === 'pending' ? 'Approve…' : 'Access'}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                      {u.role !== 'admin' ? (
                         <TouchableOpacity style={styles.actViolet} onPress={() => openRentModal(u)}>
                           <Text style={styles.actVioletText}>{u.is_rented ? 'Rent / Renew' : 'Rent ID'}</Text>
                         </TouchableOpacity>
@@ -563,9 +639,11 @@ export default function AdminScreen() {
                               {u.rent_paid ? '✓ Paid' : 'Mark Paid'}
                             </Text>
                           </TouchableOpacity>
-                          <TouchableOpacity style={styles.actGhost} onPress={() => handleRevokeRent(u)}>
-                            <Text style={styles.actGhostText}>Revoke Rent</Text>
-                          </TouchableOpacity>
+                          {u.rent_status !== 'revoked' ? (
+                            <TouchableOpacity style={styles.actGhost} onPress={() => handleRevokeRent(u)}>
+                              <Text style={styles.actGhostText}>Revoke Rent</Text>
+                            </TouchableOpacity>
+                          ) : null}
                         </>
                       ) : null}
                       <TouchableOpacity style={styles.actGhost} onPress={() => openEditModal(u)}>
@@ -736,6 +814,8 @@ export default function AdminScreen() {
               <Text style={styles.mLabel}>Password (leave blank to auto-generate)</Text>
               <TextInput style={styles.mInput} value={cPassword} onChangeText={setCPassword} placeholder="Min 8 chars or leave empty" />
 
+              <AccessPicker catalog={catalog} policy={cPolicy} extras={cExtras} allowNone={!cIsRented} hint={cIsRented ? 'A rented ID needs a policy.' : 'Without a policy the account waits for approval.'}
+                onChange={(p, x) => { setCPolicy(p); setCExtras(x); }} />
               {!cIsRented ? null : (
                 <>
                   <Text style={styles.mLabel}>Duration Presets</Text>
@@ -759,7 +839,7 @@ export default function AdminScreen() {
                   <View style={styles.twoInputRow}>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.mLabel}>Max Analyses</Text>
-                      <TextInput style={styles.mInput} value={cMaxAnalyses} onChangeText={setCMaxAnalyses} placeholder="Unlimited" keyboardType="numeric" />
+                      <TextInput style={styles.mInput} value={cMaxAnalyses} onChangeText={setCMaxAnalyses} placeholder="Needed for NER / translation" keyboardType="numeric" />
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.mLabel}>Max Chars</Text>
@@ -820,6 +900,8 @@ export default function AdminScreen() {
               </View>
               <Text style={styles.mLabel}>Plan Name</Text>
               <TextInput style={styles.mInput} value={rPlan} onChangeText={setRPlan} />
+              <AccessPicker catalog={catalog} policy={rPolicy} extras={rExtras} hint="A rented ID needs a policy."
+                onChange={(p, x) => { setRPolicy(p); setRExtras(x); }} />
               <View style={styles.twoInputRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.mLabel}>Max Analyses</Text>
@@ -850,6 +932,27 @@ export default function AdminScreen() {
               </View>
             </View>
           </ScrollView>
+        </View>
+      ) : null}
+
+      {/* MODAL: APPROVE / ACCESS */}
+      {accessTarget ? (
+        <View style={styles.modalOverlay}>
+          <View style={styles.modal}>
+            <Text style={styles.modalTitle}>
+              {accessTarget.access_state === 'pending' ? 'Approve' : 'Access of'} @{accessTarget.username}
+            </Text>
+              <AccessPicker catalog={catalog} policy={aPolicy} extras={aExtras} allowNone
+                onChange={(p, x) => { setAPolicy(p); setAExtras(x); }} />
+            <View style={styles.modalBtns}>
+              <TouchableOpacity style={styles.mCancel} onPress={() => setAccessTarget(null)}>
+                <Text style={styles.mCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.mConfirm} onPress={handleSaveAccess} disabled={saving}>
+                <Text style={styles.mConfirmText}>{saving ? 'Saving…' : 'Save access'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
         </View>
       ) : null}
 
@@ -888,6 +991,9 @@ export default function AdminScreen() {
             </Text>
             {dDecision === 'approved' ? (
               <>
+              <AccessPicker catalog={catalog} policy={dPolicy} extras={dExtras}
+                hint="Nothing chosen: the account keeps its current policy. A new account needs one."
+                onChange={(p, x) => { setDPolicy(p); setDExtras(x); }} />
                 <View style={styles.twoInputRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.mLabel}>Days</Text>

@@ -107,7 +107,13 @@ const EXPORT_OPTIONS: { key: string; label: string }[] = [
 
 // ── Main Component ─────────────────────────────────────────────
 export default function HomeScreen() {
-  const { token } = useAuth();
+  const { token, can } = useAuth();
+  const canNer = can('ner.run');
+  const canTranslate = can('translate.run');
+  const canUpload = can('documents.upload');
+  const canExport = can('export.use');
+  // Without this permission a repeated analysis is saved as a new entry instead of changing the saved one
+  const canEdit = can('annotations.edit');
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
   const [inputText, setInputText]               = useState('');
@@ -510,7 +516,7 @@ export default function HomeScreen() {
       lastAnalyzedText.current = inputText;
 
       startStep('Saving…');
-      if (savedId !== null) {
+      if (savedId !== null && canEdit) {
         await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, {
           ner_tags: JSON.stringify(nerEntities),
           source_lang: srcLang,
@@ -560,7 +566,7 @@ export default function HomeScreen() {
       lastAnalyzedText.current = inputText;
 
       startStep('Saving…');
-      if (savedId !== null) {
+      if (savedId !== null && canEdit) {
         await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, {
           translated_text: translatedText,
           source_lang: srcLang,
@@ -642,7 +648,7 @@ export default function HomeScreen() {
 
       startStep('Saving…');
       // Save exactly ONE history record containing both results
-      if (savedId !== null) {
+      if (savedId !== null && canEdit) {
         await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, {
           original_text: inputText,
           translated_text: translatedText,
@@ -776,7 +782,7 @@ export default function HomeScreen() {
                   </TouchableOpacity>
                 </>
               ) : null}
-              {Platform.OS === 'web' ? (
+              {Platform.OS === 'web' && canUpload ? (
                 <>
                   <TouchableOpacity
                     style={[styles.iconBtn, styles.iconBtnPrimary, (uploading || loading || bulkUploading) && styles.btnDisabled]}
@@ -926,7 +932,7 @@ export default function HomeScreen() {
 
           {/* Action Buttons */}
           <View style={styles.btnRow}>
-            <TouchableOpacity
+            {canNer ? (<TouchableOpacity
               style={[
                 styles.actionBtn,
                 styles.nerBtn,
@@ -942,9 +948,9 @@ export default function HomeScreen() {
                   ? (stepLabel || 'Analyzing…')
                   : 'Analyze NER'}
               </Text>
-            </TouchableOpacity>
+            </TouchableOpacity>) : null}
 
-            <TouchableOpacity
+            {canTranslate ? (<TouchableOpacity
               style={[
                 styles.actionBtn,
                 styles.translateBtn,
@@ -960,9 +966,9 @@ export default function HomeScreen() {
                   ? (stepLabel || 'Translating…')
                   : 'Translate'}
               </Text>
-            </TouchableOpacity>
+            </TouchableOpacity>) : null}
 
-            <TouchableOpacity
+            {canNer && canTranslate ? (<TouchableOpacity
               style={[
                 styles.actionBtn,
                 styles.bothBtn,
@@ -978,7 +984,7 @@ export default function HomeScreen() {
                   ? (stepLabel || 'Analyzing & Translating…')
                   : 'Analyze & Translate'}
               </Text>
-            </TouchableOpacity>
+            </TouchableOpacity>) : null}
 
             <TouchableOpacity
               style={styles.ghostBtn}
@@ -1019,7 +1025,7 @@ export default function HomeScreen() {
         <View style={[styles.card, styles.col]}>
           <View style={styles.cardHeader}>
             <Text style={styles.cardTitle}>Output</Text>
-            {hasResults ? (
+            {hasResults && canExport ? (
               <View style={styles.exportWrap}>
                 <TouchableOpacity
                   style={styles.exportDropBtn}

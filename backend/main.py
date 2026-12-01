@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
-from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, func
+from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from pymongo import MongoClient
@@ -25,6 +25,7 @@ import script_lang
 import result_cache
 import language_status
 import training_export
+import access_policy
 
 # --- Load Environment Variables ---
 load_dotenv()
@@ -118,7 +119,7 @@ class UserDB(Base):
     role                = Column(String(20), default="user", nullable=False)   # "admin" | "user"
     is_active           = Column(Boolean, default=True, nullable=False)
     is_rented           = Column(Boolean, default=False, nullable=False)
-    rent_status         = Column(String(20), default="none", nullable=False)   # none | active | expired | suspended
+    rent_status         = Column(String(20), default="none", nullable=False)   # none | active | expired | suspended | revoked
     rent_expires_at     = Column(String(50), nullable=True)
     rent_amount         = Column(Float, default=0.0, nullable=False)
     rent_paid           = Column(Boolean, default=False, nullable=False)
@@ -127,6 +128,9 @@ class UserDB(Base):
     rent_max_chars      = Column(Integer, nullable=True)
     rent_used_analyses  = Column(Integer, default=0, nullable=False)
     rent_used_chars     = Column(Integer, default=0, nullable=False)
+    rent_used_saves     = Column(Integer, default=0)                           # results saved by hand; never more than the analyses used
+    access_policy       = Column(String(30), default=access_policy.NO_ACCESS)  # see access_policy.py; empty or unknown = no access
+    access_extras       = Column(Text, default="[]")                           # JSON list of extra permissions
     created_at          = Column(String(50), nullable=True)
     annotations         = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
 
@@ -162,6 +166,22 @@ class RentalLogDB(Base):
     details       = Column(Text, nullable=True)
     created_at    = Column(String(50), nullable=False)
 
+class ActivityLogDB(Base):
+    """Who did what and when. It never holds the user's text, results or file names: only the action, languages and sizes."""
+    __tablename__ = "activity_logs"
+    id          = Column(Integer, primary_key=True, index=True)
+    user_id     = Column(Integer, nullable=True, index=True)    # the account it is about; emptied when that account is deleted
+    username    = Column(String(100), nullable=False)           # ... and its name at that time
+    actor       = Column(String(100), nullable=False)           # who did it: the user, or the admin
+    action      = Column(String(40), nullable=False, index=True)
+    ok          = Column(Boolean, nullable=False, default=True)
+    source_lang = Column(String(16), nullable=True)
+    target_lang = Column(String(16), nullable=True)
+    chars       = Column(Integer, nullable=True)
+    ref_id      = Column(String(40), nullable=True)             # annotation or job id
+    details     = Column(String(300), nullable=True)            # admin actions only, e.g. the old and the new policy
+    created_at  = Column(String(40), nullable=False, index=True)    # UTC, always the same format, so it sorts as text
+
 class AnnotationDB(Base):
     __tablename__ = "annotations"
     id              = Column(Integer, primary_key=True, index=True)
@@ -194,6 +214,8 @@ class JobDB(Base):
     warnings    = Column(Text, default="[]")              # JSON list
     result      = Column(Text, nullable=True)             # JSON object
     attempts    = Column(Integer, default=1)              # 2 = restarted once after a server restart
+    charged_analyses = Column(Integer, default=0)         # rental usage taken when the job started (what did not succeed is given back)
+    charged_chars    = Column(Integer, default=0)
     created     = Column(Float)
     updated     = Column(Float)
 
@@ -209,6 +231,8 @@ _COLUMN_MIGRATIONS = [
 ]
 _JOB_COLUMN_MIGRATIONS = [
     ("mode", "VARCHAR(16) DEFAULT 'both'"),
+    ("charged_analyses", "INTEGER DEFAULT 0"),
+    ("charged_chars",    "INTEGER DEFAULT 0"),
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
@@ -223,6 +247,8 @@ _USER_COLUMN_MIGRATIONS = [
     ("rent_max_chars",     "INTEGER"),
     ("rent_used_analyses", "INTEGER DEFAULT 0"),
     ("rent_used_chars",    "INTEGER DEFAULT 0"),
+    ("rent_used_saves",    "INTEGER DEFAULT 0"),
+    ("access_extras",      "TEXT"),
     ("created_at",         "VARCHAR(50)"),
 ]
 
@@ -235,10 +261,26 @@ def _migrate_table(table: str, cols: list):
                 conn.commit()
             logger.info(f"Added {name} column to {table} table.")
 
+def _add_access_policy_column():
+    """Databases from before access policies: existing accounts keep what they could do, until the admin reviews them.
+
+    The column has no database default and is filled in the same transaction. An account that is missed for any reason has no policy, which means
+    no access, never full access. This runs only when the column is missing, so it can never approve an account created later."""
+    if "access_policy" in [c["name"] for c in inspect(engine).get_columns("users")]:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE users ADD COLUMN access_policy VARCHAR(30)"))
+        kept = conn.execute(
+            text("UPDATE users SET access_policy = :policy, access_extras = :extras"),
+            {"policy": access_policy.EXISTING_ACCOUNT_POLICY, "extras": access_policy.dump_extras(access_policy.EXISTING_ACCOUNT_EXTRAS)},
+        ).rowcount
+    logger.warning(f"Access policies added: {kept} existing account(s) keep their access. Review them in the admin panel.")
+
 def _add_missing_columns():
     try:
         _migrate_table("annotations", _COLUMN_MIGRATIONS)
         _migrate_table("users", _USER_COLUMN_MIGRATIONS)
+        _add_access_policy_column()
         _migrate_table("jobs", _JOB_COLUMN_MIGRATIONS)
     except Exception as e:
         logger.warning(f"Migration check: {e}")
@@ -284,7 +326,7 @@ def seed_admin_from_env():
     username = os.getenv("ADMIN_USERNAME", "").strip()
     password = os.getenv("ADMIN_PASSWORD", "")
     if not username:
-        logger.info("ADMIN_USERNAME is not set: nobody can use the admin panel.")
+        logger.warning("ADMIN_USERNAME is not set: nobody can use the admin panel, so nobody can approve new accounts.")
         return
     db = SessionLocal()
     try:
@@ -505,14 +547,21 @@ def _log_rental(
     ))
 
 
-def _sync_user_rental_expiry(user: UserDB, db: Session) -> bool:
-    """Return True if this rented account is currently expired (marking active->expired in DB if needed)."""
+def _rental_state(user: UserDB) -> str:
+    """none | active | expired | suspended | revoked, judged by the clock and not only by the stored status. Anything unclear is closed."""
     if not user.is_rented:
+        return "none"
+    if user.rent_status == "active":
+        exp = _parse_iso_dt(user.rent_expires_at)
+        return "active" if exp is not None and datetime.now(timezone.utc) < exp else "expired"
+    return user.rent_status if user.rent_status in ("expired", "revoked") else "suspended"
+
+
+def _sync_user_rental_expiry(user: UserDB, db: Session) -> bool:
+    """Record an expiry in the database and the rental log. Returns True if the rental has expired."""
+    if _rental_state(user) != "expired":
         return False
-    if user.rent_status == "expired":
-        return True
-    exp = _parse_iso_dt(user.rent_expires_at)
-    if user.rent_status == "active" and exp is not None and datetime.now(timezone.utc) >= exp:
+    if user.rent_status != "expired":
         user.rent_status = "expired"
         _log_rental(
             db, user, action="expired", actor="system",
@@ -521,8 +570,72 @@ def _sync_user_rental_expiry(user: UserDB, db: Session) -> bool:
         )
         db.commit()
         db.refresh(user)
-        return True
-    return False
+    return True
+
+
+ACCESS_MESSAGES = {
+    "disabled":  "Your account has been disabled by an administrator.",
+    "pending":   "Your account is waiting for the administrator's approval. You cannot use any feature yet.",
+    "expired":   "Your rented ID has expired. You can see its status and request a renewal.",
+    "suspended": "Your rented ID is suspended. Please contact the administrator.",
+    "revoked":   "Your rented ID has been revoked. Please contact the administrator.",
+}
+
+
+def _access_state(user: UserDB) -> str:
+    """active | pending | expired | suspended | revoked | disabled. Only "active" accounts have permissions."""
+    if user.is_active is False:
+        return "disabled"
+    if _is_admin(user):
+        return "active"
+    rental = _rental_state(user)
+    if rental not in ("none", "active"):
+        return rental
+    return "active" if access_policy.permissions_for(user.access_policy) else "pending"
+
+
+def _permissions(user: UserDB) -> frozenset:
+    if _access_state(user) != "active":
+        return frozenset()
+    if _is_admin(user):
+        return access_policy.all_permissions()
+    return access_policy.permissions_for(user.access_policy, access_policy.parse_extras(user.access_extras))
+
+
+def _can_request_rental(user: UserDB) -> bool:
+    return not _is_admin(user) and _access_state(user) in ("pending", "active", "expired")
+
+
+def _check_permissions(user: UserDB, *needed: str, any_of: bool = False):
+    """403 unless the account has every needed permission (or, with any_of, at least one of them)."""
+    state = _access_state(user)
+    if state != "active":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ACCESS_MESSAGES[state])
+    have = _permissions(user)
+    if not (any(p in have for p in needed) if any_of else all(p in have for p in needed)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Your account does not have permission to do this. Please contact the administrator.")
+
+
+def _log_activity(user_id: Optional[int], username: str, action: str, ok: bool = True, actor: Optional[str] = None,
+                  source_lang: Optional[str] = None, target_lang: Optional[str] = None, chars: Optional[int] = None,
+                  ref_id=None, details: Optional[str] = None):
+    """Add one row to the activity log. Never pass text, results or file names. Call it after the request's own commit (it uses its own
+    connection). A failure is logged by type only and never breaks the request."""
+    db = SessionLocal()
+    try:
+        db.add(ActivityLogDB(
+            user_id=user_id, username=username, actor=actor or username, action=action, ok=ok,
+            source_lang=(source_lang or "")[:16] or None, target_lang=(target_lang or "")[:16] or None, chars=chars,
+            ref_id=str(ref_id)[:40] if ref_id is not None else None, details=(details or "")[:300] or None,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        ))
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not write to the activity log ({type(e).__name__})")
+    finally:
+        db.close()
 
 
 def _rental_days_left(user: UserDB) -> Optional[float]:
@@ -538,12 +651,14 @@ def _rental_days_left(user: UserDB) -> Optional[float]:
 def _rental_warning(user: UserDB, days_left: Optional[float]) -> Optional[str]:
     if not user.is_rented:
         return None
-    if user.rent_status == "active" and days_left is not None and days_left <= 3.0:
+    if _rental_state(user) != "active":
+        return None
+    if days_left is not None and days_left <= 3.0:
         if days_left < 1.0:
             return "Your rented ID expires in less than 24 hours. Request a renewal to avoid interruption."
         d = int(round(days_left))
         return f"Your rented ID expires in {d} day{'s' if d != 1 else ''}. Request a renewal soon."
-    if user.rent_status == "active" and user.rent_max_analyses:
+    if user.rent_max_analyses:
         rem = user.rent_max_analyses - (user.rent_used_analyses or 0)
         if rem <= max(2, int(user.rent_max_analyses * 0.1)):
             return f"Only {max(0, rem)} analyses remaining in your rental quota."
@@ -559,7 +674,7 @@ def _user_to_out(user: UserDB) -> dict:
         "role": "admin" if _is_admin(user) else "user",
         "is_active": bool(user.is_active if user.is_active is not None else True),
         "is_rented": bool(user.is_rented),
-        "rent_status": user.rent_status or "none",
+        "rent_status": _rental_state(user),
         "rent_expires_at": user.rent_expires_at,
         "rent_days_left": days_left,
         "rent_warning": _rental_warning(user, days_left),
@@ -570,37 +685,96 @@ def _user_to_out(user: UserDB) -> dict:
         "rent_max_chars": user.rent_max_chars,
         "rent_used_analyses": int(user.rent_used_analyses or 0),
         "rent_used_chars": int(user.rent_used_chars or 0),
+        "access_policy": user.access_policy if user.access_policy in access_policy.POLICIES else access_policy.NO_ACCESS,
+        "access_policy_label": "Administrator" if _is_admin(user) else access_policy.label(user.access_policy),
+        "access_extras": list(access_policy.parse_extras(user.access_extras)),
+        "access_state": _access_state(user),
+        "access_message": ACCESS_MESSAGES.get(_access_state(user)),
+        "permissions": sorted(_permissions(user)),
+        "can_request_rental": _can_request_rental(user),
         "created_at": user.created_at,
     }
 
 
-def _check_rental_quota(user: UserDB, chars: int = 0, need_analysis: bool = False):
+def _reserve_usage(user: UserDB, analyses: int, chars: int) -> bool:
+    """Take rental usage BEFORE the work starts. Returns True if something was taken (only rented IDs have limits).
+
+    Check and increase are one UPDATE statement, so requests sent at the same moment cannot pass the limit together. Whatever does not
+    succeed is given back with _refund_usage()."""
     if not user.is_rented or _is_admin(user):
-        return
-    if user.rent_max_analyses and user.rent_max_analyses > 0 and need_analysis:
-        used = int(user.rent_used_analyses or 0)
-        if used >= user.rent_max_analyses:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Rental analysis quota reached ({used}/{user.rent_max_analyses}). Please contact admin to renew or upgrade.",
-            )
-    if user.rent_max_chars and user.rent_max_chars > 0 and chars > 0:
-        used_c = int(user.rent_used_chars or 0)
-        if used_c + chars > user.rent_max_chars:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Rental character quota reached ({used_c:,}/{user.rent_max_chars:,} chars). Please contact admin to upgrade.",
-            )
+        return False
+    used_a = func.coalesce(UserDB.rent_used_analyses, 0)
+    used_c = func.coalesce(UserDB.rent_used_chars, 0)
+    db = SessionLocal()
+    try:
+        taken = db.query(UserDB).filter(
+            UserDB.id == user.id, UserDB.is_rented.is_(True), UserDB.rent_status == "active",
+            or_(UserDB.rent_max_analyses.is_(None), UserDB.rent_max_analyses <= 0, used_a + analyses <= UserDB.rent_max_analyses),
+            or_(UserDB.rent_max_chars.is_(None), UserDB.rent_max_chars <= 0, used_c + chars <= UserDB.rent_max_chars),
+        ).update({UserDB.rent_used_analyses: used_a + analyses, UserDB.rent_used_chars: used_c + chars}, synchronize_session=False)
+        db.commit()
+        if taken:
+            return True
+        row = db.get(UserDB, user.id)
+        if row is None or _access_state(row) != "active":
+            raise HTTPException(status_code=403, detail=ACCESS_MESSAGES[_access_state(row)] if row else "This account no longer exists.")
+        a, max_a, c, max_c = int(row.rent_used_analyses or 0), row.rent_max_analyses, int(row.rent_used_chars or 0), row.rent_max_chars
+        if max_a and a + analyses > max_a:
+            raise HTTPException(status_code=403, detail=f"Rental analysis limit reached: {a}/{max_a} used, this needs {analyses} more. "
+                                                        "Please request a renewal or contact the administrator.")
+        raise HTTPException(status_code=403, detail=f"Rental character limit reached: {c:,}/{max_c or 0:,} used, this needs {chars:,} more. "
+                                                    "Please request a renewal or contact the administrator.")
+    finally:
+        db.close()
 
 
-def _consume_rental_quota(user: UserDB, db: Session, chars: int = 0, analyses: int = 0):
-    if not user.is_rented or _is_admin(user):
+def _refund_usage(user_id: int, analyses: int, chars: int):
+    """Give usage back when the work did not succeed. Never below 0 (the admin may have reset the usage meanwhile)."""
+    if analyses <= 0 and chars <= 0:
         return
-    if analyses:
-        user.rent_used_analyses = int(user.rent_used_analyses or 0) + analyses
-    if chars:
-        user.rent_used_chars = int(user.rent_used_chars or 0) + chars
-    db.commit()
+    db = SessionLocal()
+    try:
+        db.query(UserDB).filter(UserDB.id == user_id).update({
+            UserDB.rent_used_analyses: case((UserDB.rent_used_analyses > analyses, UserDB.rent_used_analyses - analyses), else_=0),
+            UserDB.rent_used_chars: case((UserDB.rent_used_chars > chars, UserDB.rent_used_chars - chars), else_=0),
+        }, synchronize_session=False)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Could not give back rental usage for user {user_id} ({type(e).__name__})")
+    finally:
+        db.close()
+
+
+def _reserve_save(user: UserDB) -> bool:
+    """A rented ID can save one new result per analysis it has used. Saving costs nothing, so the result of the last allowed analysis can
+    always be saved, but saving cannot go on for ever. Returns True if a save was taken."""
+    if not user.is_rented or _is_admin(user):
+        return False
+    saves = func.coalesce(UserDB.rent_used_saves, 0)
+    db = SessionLocal()
+    try:
+        taken = db.query(UserDB).filter(UserDB.id == user.id, saves < func.coalesce(UserDB.rent_used_analyses, 0)).update(
+            {UserDB.rent_used_saves: saves + 1}, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    if not taken:
+        raise HTTPException(status_code=403, detail="Run NER or a translation first: each analysis can be saved once.")
+    return True
+
+
+def _refund_save(user_id: int):
+    db = SessionLocal()
+    try:
+        db.query(UserDB).filter(UserDB.id == user_id, UserDB.rent_used_saves > 0).update(
+            {UserDB.rent_used_saves: UserDB.rent_used_saves - 1}, synchronize_session=False)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Could not give back a save for user {user_id} ({type(e).__name__})")
+    finally:
+        db.close()
 
 
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> UserDB:
@@ -623,12 +797,26 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if not hmac.compare_digest(str(payload.get("acc") or "").encode("utf-8"), _account_fingerprint(user.hashed_password).encode("utf-8")):
         raise exc
     if user.is_active is False:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been disabled by an administrator.")
-    if user.is_rented and not _is_admin(user):
-        if _sync_user_rental_expiry(user, db) or user.rent_status in ("expired", "suspended"):
-            msg = "Your rented ID has expired. Please contact the administrator to renew." if user.rent_status == "expired" else "Your rented ID is currently suspended."
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ACCESS_MESSAGES["disabled"])
+    if not _is_admin(user):
+        _sync_user_rental_expiry(user, db)
     return user
+
+
+def require_permission(*needed: str, any_of: bool = False):
+    """The signed-in user, if the account's policy allows this.
+
+    get_current_user alone only proves WHO is calling, so it also lets in accounts that are waiting for approval, expired or revoked. Use it
+    directly only for what those accounts need (their own status, a renewal request, stopping their own job). Every other route needs
+    require_permission or require_admin; tests/test_access_policies.py checks every route."""
+    unknown = [p for p in needed if p not in access_policy.PERMISSIONS]
+    if unknown or not needed:
+        raise ValueError(f"Unknown or missing permission: {unknown}")      # a typo stops the server at startup
+
+    def check(current_user: UserDB = Depends(get_current_user)) -> UserDB:
+        _check_permissions(current_user, *needed, any_of=any_of)
+        return current_user
+    return check
 
 
 def require_admin(current_user: UserDB = Depends(get_current_user)) -> UserDB:
@@ -673,6 +861,13 @@ class UserOut(BaseModel):
     rent_max_chars: Optional[int] = None
     rent_used_analyses: int = 0
     rent_used_chars: int = 0
+    access_policy: str = access_policy.NO_ACCESS
+    access_policy_label: str = ""
+    access_extras: List[str] = []
+    access_state: str = "pending"
+    access_message: Optional[str] = None
+    permissions: List[str] = []
+    can_request_rental: bool = False
     created_at: Optional[str] = None
     class Config:
         from_attributes = True
@@ -1443,6 +1638,8 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
         is_active       = True,
         is_rented       = False,
         rent_status     = "none",
+        access_policy   = access_policy.NO_ACCESS,             # nothing works until the admin chooses a policy
+        access_extras   = "[]",
         created_at      = datetime.now(timezone.utc).isoformat(),
     )
     db.add(new_user)
@@ -1452,7 +1649,9 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=400, detail="Username or email already registered")
     db.refresh(new_user)
-    return _user_to_out(new_user)
+    out = _user_to_out(new_user)
+    _log_activity(out["id"], out["username"], "register")
+    return out
 
 @app.post("/api/auth/login", response_model=Token)
 def login_user(user: UserLogin, db: Session = Depends(get_db)):
@@ -1468,11 +1667,12 @@ def login_user(user: UserLogin, db: Session = Depends(get_db)):
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your account has been disabled by an administrator.",
         )
-    if db_user.is_rented and not _is_admin(db_user):
-        if _sync_user_rental_expiry(db_user, db) or db_user.rent_status in ("expired", "suspended"):
-            msg = "Your rented ID has expired. Please contact the administrator to renew." if db_user.rent_status == "expired" else "Your rented ID is currently suspended."
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
-    return {"access_token": create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password)}), "token_type": "bearer"}
+    # Accounts that are waiting, expired, suspended or revoked may log in, but only to see their status (see require_permission)
+    if not _is_admin(db_user):
+        _sync_user_rental_expiry(db_user, db)
+    token = create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password)})
+    _log_activity(db_user.id, db_user.username, "login")
+    return {"access_token": token, "token_type": "bearer"}
 
 @app.get("/api/auth/me", response_model=UserOut)
 def get_me(current_user: UserDB = Depends(get_current_user)):
@@ -1481,7 +1681,7 @@ def get_me(current_user: UserDB = Depends(get_current_user)):
 # ── Language Detection ───────────────────────────────────
 
 @app.post("/api/detect-language")
-def detect_lang(req: TextRequest, current_user: UserDB = Depends(get_current_user)):
+def detect_lang(req: TextRequest, current_user: UserDB = Depends(require_permission("ner.run", "translate.run", any_of=True))):
     # detected_language is null when detection fails; the client decides on a fallback
     lang = detect_language(req.text)
     return {"detected_language": lang, "romanized": lang == "hi" and hinglish.is_romanized_hindi(req.text)}
@@ -1489,11 +1689,15 @@ def detect_lang(req: TextRequest, current_user: UserDB = Depends(get_current_use
 # ── NER ─────────────────────────────────────────────────
 
 @app.post("/api/ner")
-def perform_ner(req: TextRequest, current_user: UserDB = Depends(get_current_user)):
+def perform_ner(req: TextRequest, current_user: UserDB = Depends(require_permission("ner.run"))):
     t_start = time.perf_counter()
+    user_id, username, chars = current_user.id, current_user.username, len(req.text)
+    charged = started = ok = False
+    lang = None
     try:
         _check_length(req.text)
-        _check_rental_quota(current_user, chars=len(req.text), need_analysis=True)
+        charged = _reserve_usage(current_user, 1, chars)
+        started = True
         t_detect = 0.0
         if req.lang and req.lang != "auto":
             lang = normalize_lang(req.lang)
@@ -1516,21 +1720,31 @@ def perform_ner(req: TextRequest, current_user: UserDB = Depends(get_current_use
             f"(lang_detect: {t_detect:.3f}s, model_get: {t_model:.3f}s, inference: {t_infer:.3f}s) "
             f"lang='{lang}' chars={len(req.text)} entities={len(entities)}"
         )
+        ok = True
         return {"entities": entities}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"NER error: {e}")
         raise HTTPException(status_code=500, detail="Entity recognition failed.")
+    finally:
+        if charged and not ok:
+            _refund_usage(user_id, 1, chars)
+        if started:
+            _log_activity(user_id, username, "ner", ok=ok, source_lang=lang, chars=chars)
 
 # ── Translation ──────────────────────────────────────────
 
 @app.post("/api/translate")
-def translate(req: TranslationRequest, current_user: UserDB = Depends(get_current_user)):
+def translate(req: TranslationRequest, current_user: UserDB = Depends(require_permission("translate.run"))):
     t_start = time.perf_counter()
+    user_id, username, chars = current_user.id, current_user.username, len(req.text)
+    charged = started = ok = translated_something = False
+    src_norm = tgt_norm = None
     try:
         _check_length(req.text)
-        _check_rental_quota(current_user, chars=len(req.text), need_analysis=True)
+        charged = _reserve_usage(current_user, 1, chars)
+        started = True
         t_detect = 0.0
         if req.source_lang and req.source_lang != "auto":
             src = req.source_lang
@@ -1553,12 +1767,19 @@ def translate(req: TranslationRequest, current_user: UserDB = Depends(get_curren
             f"(lang_detect: {t_detect:.3f}s, inference: {t_infer:.3f}s) "
             f"{src_norm}->{tgt_norm} chars={len(req.text)} via {provider_name}"
         )
+        ok = True
+        translated_something = bool(used)               # nothing is translated (or counted) when both languages are the same
         return {"translated_text": translated, "provider": provider_name}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Translation error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if charged and not translated_something:
+            _refund_usage(user_id, 1, chars)
+        if started:
+            _log_activity(user_id, username, "translate", ok=ok, source_lang=src_norm, target_lang=tgt_norm, chars=chars)
 
 # ── Annotations (per-user) ───────────────────────────────
 
@@ -1566,21 +1787,30 @@ def translate(req: TranslationRequest, current_user: UserDB = Depends(get_curren
 def save_annotation(
     annotation: AnnotationCreate,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.save")),
 ):
     ner_tags = _parse_ner_tags(annotation.ner_tags)   # validate before touching any DB
-    row, mongo_doc = _store_annotation(
-        db, current_user.id, annotation.original_text, annotation.translated_text, ner_tags,
-        annotation.source_lang or "en", annotation.target_lang or "fr", annotation.source_name,
-    )
-    _consume_rental_quota(current_user, db, chars=len(annotation.original_text or ""), analyses=1)
-    return _build_response(row, mongo_doc)
+    user_id, username = current_user.id, current_user.username
+    taken = _reserve_save(current_user)
+    try:
+        row, mongo_doc = _store_annotation(
+            db, user_id, annotation.original_text, annotation.translated_text, ner_tags,
+            annotation.source_lang or "en", annotation.target_lang or "fr", annotation.source_name,
+        )
+    except Exception:
+        if taken:
+            _refund_save(user_id)
+        raise
+    out = _build_response(row, mongo_doc)
+    _log_activity(user_id, username, "annotation.save", source_lang=row.source_lang, target_lang=row.target_lang,
+                  chars=len(annotation.original_text or ""), ref_id=row.id)
+    return out
 
 @app.get("/api/annotations", response_model=List[AnnotationResponse])
 def get_annotations(
     skip: int = 0, limit: int = 100,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.view")),
 ):
     rows = (
         db.query(AnnotationDB)
@@ -1596,7 +1826,7 @@ def get_annotations(
 def get_annotation(
     annotation_id: int,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.view")),
 ):
     row = db.query(AnnotationDB).filter(
         AnnotationDB.id == annotation_id,
@@ -1611,7 +1841,7 @@ def update_annotation(
     annotation_id: int,
     update: AnnotationUpdate,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.edit")),
 ):
     row = db.query(AnnotationDB).filter(
         AnnotationDB.id == annotation_id,
@@ -1637,13 +1867,14 @@ def update_annotation(
             raise HTTPException(status_code=503, detail="NER store unavailable; nothing was updated.")
     db.commit()
     db.refresh(row)
+    _log_activity(current_user.id, current_user.username, "annotation.edit", ref_id=annotation_id)
     return _build_response(row, ner_collection.find_one({"annotation_id": annotation_id}))
 
 @app.delete("/api/annotations/{annotation_id}")
 def delete_annotation(
     annotation_id: int,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.edit")),
 ):
     row = db.query(AnnotationDB).filter(
         AnnotationDB.id == annotation_id,
@@ -1657,6 +1888,7 @@ def delete_annotation(
         ner_collection.delete_one({"annotation_id": annotation_id})
     except PyMongoError as e:
         logger.warning(f"Orphaned NER doc for annotation {annotation_id}: {e}")
+    _log_activity(current_user.id, current_user.username, "annotation.delete", ref_id=annotation_id)
     return {"message": f"Annotation {annotation_id} deleted"}
 
 @app.get("/api/export")
@@ -1664,7 +1896,7 @@ def export_annotations(
     format: Optional[str] = None,
     annotation_id: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("export.use")),
 ):
     query = db.query(AnnotationDB).filter(
         AnnotationDB.user_id == current_user.id
@@ -1686,10 +1918,13 @@ def export_annotations(
             "ner_tags":        mongo_doc["ner_tags"] if mongo_doc and mongo_doc.get("ner_tags") else [],
         })
 
-    if not format:
+    fmt = (format or "").lower().strip()
+    if fmt in ("", "conll", "bio", "conll_bio", "conll-bio", "jsonl"):
+        _log_activity(current_user.id, current_user.username, "export", ref_id=annotation_id,
+                      chars=sum(len(r["original_text"] or "") + len(r["translated_text"] or "") for r in result))
+    if not fmt:
         return result
 
-    fmt = format.lower().strip()
     if fmt in ("conll", "bio", "conll_bio", "conll-bio"):
         content = training_export.export_conll(result)
         return PlainTextResponse(
@@ -1723,6 +1958,8 @@ class AnnotationPatch(BaseModel):
     original_text:   Optional[str] = None
     translated_text: Optional[str] = None
     ner_tags:        Optional[str] = None
+    source_lang:     Optional[str] = None       # patch_annotation reads these two; without them every edit failed
+    target_lang:     Optional[str] = None
 
 def _build_review_response(row: AnnotationDB, mongo_doc) -> dict:
     tags = mongo_doc["ner_tags"] if mongo_doc and mongo_doc.get("ner_tags") else []
@@ -1746,7 +1983,7 @@ def get_review_queue(
     limit: int = 20,
     status: str = "all",
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.edit")),
 ):
     """List annotations for human review. status=all|pending|approved|rejected"""
     limit = max(1, min(limit, 100))
@@ -1770,7 +2007,7 @@ def review_annotation(
     annotation_id: int,
     update: ReviewUpdate,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.edit")),
 ):
     """Approve, reject or reset an annotation's review status."""
     if update.review_status not in ("pending", "approved", "rejected"):
@@ -1787,6 +2024,7 @@ def review_annotation(
     row.reviewed_at   = datetime.now(timezone.utc).isoformat()
     db.commit()
     db.refresh(row)
+    _log_activity(current_user.id, current_user.username, "annotation.review", ref_id=annotation_id)
     mongo_doc = ner_collection.find_one({"annotation_id": annotation_id})
     return _build_review_response(row, mongo_doc)
 
@@ -1795,7 +2033,7 @@ def patch_annotation(
     annotation_id: int,
     update: AnnotationPatch,
     db: Session = Depends(get_db),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("annotations.edit")),
 ):
     """Edit original text, translation, or NER tags of a saved annotation."""
     row = db.query(AnnotationDB).filter(
@@ -1826,6 +2064,7 @@ def patch_annotation(
     row.reviewed_at   = None
     db.commit()
     db.refresh(row)
+    _log_activity(current_user.id, current_user.username, "annotation.edit", ref_id=annotation_id)
     mongo_doc = ner_collection.find_one({"annotation_id": annotation_id})
     return _build_review_response(row, mongo_doc)
 
@@ -1892,7 +2131,45 @@ ACTIVE_JOB_STATES = ("queued", "running")
 MAX_JOB_ATTEMPTS = 2                # a job interrupted by a restart is restarted once automatically; after that the user restarts it
 JOB_SAVE_INTERVAL = 2.0             # seconds between progress writes (status changes are always written at once)
 _JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "mode", "status", "stage", "progress", "error",
-               "warnings", "result", "attempts", "created")
+               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars")
+
+def _job_access_problem(user_id: int, mode: str) -> Optional[str]:
+    """Why this user may not run a document job now, or None. A job runs in the background, long after the request was checked."""
+    db = SessionLocal()
+    try:
+        user = db.get(UserDB, user_id)
+        if user is None:
+            return "This account no longer exists."
+        needed = ["documents.upload", "annotations.save"]
+        needed += ["ner.run"] if mode in ("ner", "both") else []
+        needed += ["translate.run"] if mode in ("translate", "both") else []
+        try:
+            _check_permissions(user, *needed)
+        except HTTPException as e:
+            return str(e.detail)
+        return None
+    finally:
+        db.close()
+
+def _stop_jobs_without_access(user_id: int):
+    """Call after the admin changed or removed an account's access: running jobs that are no longer allowed stop."""
+    with JOBS_LOCK:
+        live = [j for j in JOBS.values() if j["user_id"] == user_id and j["status"] in ACTIVE_JOB_STATES]
+    for job in live:
+        if _job_access_problem(user_id, job.get("mode") or "both"):
+            with JOBS_LOCK:
+                job["cancel"] = True
+
+def _settle_job(job: dict, succeeded: int):
+    """Keep the rental usage of the parts that succeeded (entities = 1, translation = 1) and give the rest back, once."""
+    with JOBS_LOCK:
+        analyses, chars = int(job.get("charged_analyses") or 0), int(job.get("charged_chars") or 0)
+        if analyses <= succeeded:
+            return
+        back = analyses - succeeded
+        back_chars = chars // analyses * back
+        job["charged_analyses"], job["charged_chars"] = succeeded, chars - back_chars
+    _refund_usage(job["user_id"], back, back_chars)
 
 def _save_job(job: dict, force: bool = False):
     """Write a job's current state to the jobs table. Progress-only changes are throttled; a failure is logged and never stops the job."""
@@ -1924,7 +2201,8 @@ def _job_from_row(row: JobDB) -> dict:
     return {"id": row.id, "user_id": row.user_id, "doc_id": row.doc_id, "filename": row.filename, "source_lang": row.source_lang,
             "target_lang": row.target_lang, "mode": row.mode or "both", "status": row.status, "stage": row.stage, "progress": row.progress or 0.0,
             "error": row.error, "warnings": json.loads(row.warnings or "[]"), "result": json.loads(row.result) if row.result else None,
-            "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False}
+            "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False,
+            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0}
 
 def recover_jobs() -> dict:
     """At startup: jobs that were queued or running when the server stopped are restarted once from their saved document;
@@ -1951,6 +2229,7 @@ def recover_jobs() -> dict:
             restarted += 1
         else:
             why = "its document has expired" if not doc_ok else "it was already restarted once"
+            _settle_job(job, 0)
             job.update(status="error", stage="Failed",
                        error=f"The server restarted while this document was being processed and the job could not be resumed ({why}). "
                              "Please upload the document and run it again.")
@@ -1975,7 +2254,7 @@ def _load_doc(doc_id: str, user_id: int):
     return meta, text_path
 
 @app.post("/api/documents")
-def upload_document(file: UploadFile = File(...), current_user: UserDB = Depends(get_current_user)):
+def upload_document(file: UploadFile = File(...), current_user: UserDB = Depends(require_permission("documents.upload"))):
     """Receive a file, extract its text and keep it server-side for a later analyze call."""
     _purge_old()
     name = Path(file.filename or "document").name[:200]
@@ -2020,7 +2299,8 @@ def upload_document(file: UploadFile = File(...), current_user: UserDB = Depends
     (DOC_DIR / f"{doc_id}.txt").write_text(text, encoding="utf-8")
     meta = {"user_id": current_user.id, "filename": name, "size": size, "chars": len(text), "info": info}
     (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
-    logger.info(f"Document {name} ({size} bytes) -> {len(text)} chars for user {current_user.id}")
+    logger.info(f"Document upload ({size} bytes) -> {len(text)} chars for user {current_user.id}")
+    _log_activity(current_user.id, current_user.username, "document.upload", chars=len(text))
     return {
         "doc_id":            doc_id,
         "filename":          name,
@@ -2035,10 +2315,11 @@ def upload_document(file: UploadFile = File(...), current_user: UserDB = Depends
 @app.post("/api/documents/bulk")
 async def upload_documents_bulk(
     files: List[UploadFile] = File(...),
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_permission("documents.upload")),
 ):
     """Upload up to 20 files at once. Returns {uploaded: [...], errors: [...]}."""
     MAX_BULK = 20
+    user_id, username = current_user.id, current_user.username      # the files are read in other threads; the database session is not shared with them
     if len(files) > MAX_BULK:
         raise HTTPException(status_code=400, detail=f"Too many files (max {MAX_BULK} per request).")
     _purge_old()
@@ -2076,9 +2357,10 @@ async def upload_documents_bulk(
         if len(text) > MAX_DOC_CHARS:
             return None, {"filename": name, "error": f"Document too large ({len(text):,} chars; max {MAX_DOC_CHARS:,})."}
         (DOC_DIR / f"{doc_id}.txt").write_text(text, encoding="utf-8")
-        meta = {"user_id": current_user.id, "filename": name, "size": size, "chars": len(text), "info": info}
+        meta = {"user_id": user_id, "filename": name, "size": size, "chars": len(text), "info": info}
         (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
-        logger.info(f"Bulk upload: {name} ({size} bytes) -> {len(text)} chars for user {current_user.id}")
+        logger.info(f"Bulk upload ({size} bytes) -> {len(text)} chars for user {user_id}")
+        _log_activity(user_id, username, "document.upload", chars=len(text))
         return {
             "doc_id":            doc_id,
             "filename":          name,
@@ -2097,7 +2379,7 @@ async def upload_documents_bulk(
     return {"uploaded": uploaded, "errors": errors}
 
 @app.delete("/api/documents/{doc_id}")
-def delete_document(doc_id: str, current_user: UserDB = Depends(get_current_user)):
+def delete_document(doc_id: str, current_user: UserDB = Depends(require_permission("documents.upload"))):
     _load_doc(doc_id, current_user.id)                    # ownership check
     for ext in (".txt", ".json"):
         (DOC_DIR / f"{doc_id}{ext}").unlink(missing_ok=True)
@@ -2144,6 +2426,17 @@ def _run_document_job(job_id: str):
             job.update(kw)
         _save_job(job, force="status" in kw)        # a new status is written at once; stage/progress at most every JOB_SAVE_INTERVAL
 
+    def log_job(ok, source=None, target=None, chars=None, annotation_id=None):
+        db = SessionLocal()
+        try:
+            owner = db.get(UserDB, job["user_id"])
+            name = owner.username if owner else None
+        finally:
+            db.close()
+        if name:                                    # a deleted account gets no new rows
+            _log_activity(job["user_id"], name, f"document.{mode}", ok=ok, source_lang=source, target_lang=target, chars=chars,
+                          ref_id=annotation_id if annotation_id is not None else job_id)
+
     mode = job.get("mode", "both")
     run_ner_flag = mode in ("ner", "both")
     run_tr_flag  = mode in ("translate", "both")
@@ -2175,6 +2468,9 @@ def _run_document_job(job_id: str):
 
     pool = None
     try:
+        problem = _job_access_problem(job["user_id"], mode)          # e.g. revoked while the job waited or the server restarted
+        if problem:
+            raise RuntimeError(problem)
         update(status="running", stage="Reading document", progress=0.01)
         meta, text_path = _load_doc(job["doc_id"], job["user_id"])
         text = text_path.read_text(encoding="utf-8")
@@ -2263,6 +2559,9 @@ def _run_document_job(job_id: str):
             db.close()
 
         summary = _summarize_entities(entities) if entities else []
+        translation_ok = attempted > failed
+        _settle_job(job, int(run_ner_flag) + int(translation_ok))
+        log_job(True, src, tgt if run_tr_flag else None, len(text), annotation_id)
         update(status="done", stage="Done", progress=1.0, warnings=warnings, result={
             "annotation_id":    annotation_id,
             "mode":             mode,
@@ -2278,14 +2577,22 @@ def _run_document_job(job_id: str):
         })
         logger.info(f"Job {job_id} done: {len(text)} chars, {len(entities)} entities, annotation {annotation_id}")
     except JobCancelled:
+        _settle_job(job, 0)
+        log_job(False)
         update(status="cancelled", stage="Cancelled")
     except HTTPException as e:
+        _settle_job(job, 0)
+        log_job(False)
         update(status="error", stage="Failed", error=str(e.detail))
     except RuntimeError as e:                      # expected, user-facing failures (e.g. translator down)
         logger.warning(f"Job {job_id} failed: {e}")
+        _settle_job(job, 0)
+        log_job(False)
         update(status="error", stage="Failed", error=str(e))
     except Exception:
         logger.exception(f"Job {job_id} failed")
+        _settle_job(job, 0)
+        log_job(False)
         update(status="error", stage="Failed", error="Processing failed unexpectedly.")
     finally:
         if pool:
@@ -2310,7 +2617,7 @@ def _own_job(job_id: str, user_id: int) -> dict:
     return job
 
 @app.post("/api/documents/{doc_id}/analyze", status_code=202)
-def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("documents.upload", "annotations.save"))):
     meta, _ = _load_doc(doc_id, current_user.id)
     mode = (req.mode or "both").lower().strip()
     if mode not in ("ner", "translate", "both"):
@@ -2318,8 +2625,9 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Dep
     target_lang = (req.target_lang or "").strip()
     if mode in ("translate", "both") and not target_lang:
         raise HTTPException(status_code=400, detail="Choose a target language for translation.")
+    _check_permissions(current_user, *{"ner": ("ner.run",), "translate": ("translate.run",)}.get(mode, ("ner.run", "translate.run")))
     doc_chars = int(meta.get("chars") or 0)
-    _check_rental_quota(current_user, chars=doc_chars, need_analysis=True)
+    parts = 2 if mode == "both" else 1              # entities and translation count as one analysis each
     with JOBS_LOCK:
         if any(j["user_id"] == current_user.id and j["status"] in ("queued", "running") for j in JOBS.values()):
             raise HTTPException(status_code=409, detail="A document is already being processed. Wait for it or cancel it first.")
@@ -2329,14 +2637,22 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Dep
             "source_lang": req.source_lang, "target_lang": target_lang or "fr", "mode": mode,
             "status": "queued", "stage": "Queued", "progress": 0.0, "cancel": False,
             "error": None, "warnings": [], "result": None, "created": time.time(), "attempts": 1,
+            "charged_analyses": 0, "charged_chars": 0,
         }
-    _consume_rental_quota(current_user, db, chars=doc_chars, analyses=1)
+    try:
+        if _reserve_usage(current_user, parts, parts * doc_chars):
+            with JOBS_LOCK:
+                JOBS[job_id].update(charged_analyses=parts, charged_chars=parts * doc_chars)
+    except Exception:
+        with JOBS_LOCK:
+            JOBS.pop(job_id, None)                  # not started, so it must not block the next one
+        raise
     _save_job(JOBS[job_id], force=True)
     threading.Thread(target=_run_document_job, args=(job_id,), daemon=True, name=f"doc-job-{job_id[:6]}").start()
     return {"job_id": job_id}
 
 @app.get("/api/jobs")
-def list_jobs(current_user: UserDB = Depends(get_current_user)):
+def list_jobs(current_user: UserDB = Depends(require_permission("annotations.view"))):
     """The user's 10 most recent jobs, newest first, so the page can reconnect to a running job after a reload or a restart."""
     db = SessionLocal()
     try:
@@ -2351,7 +2667,7 @@ def list_jobs(current_user: UserDB = Depends(get_current_user)):
     return {"jobs": out}
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str, current_user: UserDB = Depends(get_current_user)):
+def get_job(job_id: str, current_user: UserDB = Depends(require_permission("annotations.view"))):
     return _public_job(_own_job(job_id, current_user.id))
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -2390,6 +2706,13 @@ class AdminCreateUser(BaseModel):
     rent_paid:         bool = False
     rent_max_analyses: Optional[int] = None
     rent_max_chars:    Optional[int] = None
+    access_policy:     str = access_policy.NO_ACCESS
+    access_extras:     List[str] = []
+
+
+class AdminAccessUpdate(BaseModel):
+    access_policy: str
+    access_extras: List[str] = []
 
 
 class AdminUserUpdate(BaseModel):
@@ -2409,11 +2732,13 @@ class AdminRentGrant(BaseModel):
     rent_max_chars:    Optional[int] = None
     reset_usage:       bool = False
     details:           Optional[str] = None
+    access_policy:     Optional[str] = None       # not given = keep the account's policy and extras
+    access_extras:     Optional[List[str]] = None
 
 
 class AdminRentPatch(BaseModel):
     action:            Optional[str] = None  # "revoke" | None
-    rent_status:       Optional[str] = None  # "active" | "suspended" | "expired" | "none"
+    rent_status:       Optional[str] = None  # "active" | "suspended" | "expired"
     rent_paid:         Optional[bool] = None
     rent_amount:       Optional[float] = None
     rent_max_analyses: Optional[int] = None
@@ -2431,6 +2756,42 @@ class AdminRentalDecision(BaseModel):
     rent_max_analyses: Optional[int] = None
     rent_max_chars:    Optional[int] = None
     admin_note:        Optional[str] = None
+    access_policy:     Optional[str] = None       # not given = keep the account's policy and extras
+    access_extras:     Optional[List[str]] = None
+
+
+def _access_text(user: UserDB) -> str:
+    extras = access_policy.parse_extras(user.access_extras)
+    return access_policy.label(user.access_policy) + (f" + {', '.join(extras)}" if extras else "")
+
+
+def _set_access(user: UserDB, policy: Optional[str], extras: Optional[List[str]]) -> Optional[str]:
+    """Change an account's policy and extras (not committed). Returns "old -> new" for the log, or None if nothing changed."""
+    if policy is None and extras is None:
+        return None
+    before = _access_text(user)
+    new_policy = policy if policy is not None else (user.access_policy or access_policy.NO_ACCESS)
+    try:
+        chosen = access_policy.validate(new_policy, extras or [])       # a new policy without extras starts without any
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    user.access_policy, user.access_extras = new_policy, access_policy.dump_extras(chosen)
+    after = _access_text(user)
+    return f"{before} -> {after}" if before != after else None
+
+
+def _check_rental_setup(user: UserDB):
+    """Every rented ID needs a policy, and an analysis limit if the policy allows NER or translation (not committed yet when this runs)."""
+    if not access_policy.permissions_for(user.access_policy):
+        raise HTTPException(status_code=400, detail="Choose an access policy for this rented ID.")
+    if access_policy.runs_analyses(user.access_policy) and not (user.rent_max_analyses and user.rent_max_analyses > 0):
+        raise HTTPException(status_code=400, detail="Set an analysis limit of at least 1 for this rented ID.")
+
+
+def _admin_user_out(db: Session, user: UserDB) -> dict:
+    out = _user_to_out(user)
+    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == user.id).count()
+    return out
 
 
 def _sync_all_active_rentals(db: Session):
@@ -2496,6 +2857,8 @@ def create_rental_request(
     db: Session = Depends(get_db),
     current_user: UserDB = Depends(get_current_user),
 ):
+    if not _can_request_rental(current_user):
+        raise HTTPException(status_code=403, detail=ACCESS_MESSAGES.get(_access_state(current_user), "The administrator does not need a rental."))
     if req.requested_days < 1 or req.requested_days > 3650:
         raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
     if req.offered_amount < 0:
@@ -2535,6 +2898,8 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
     rented_active = sum(1 for u in rented_users if u.rent_status == "active")
     rented_expired = sum(1 for u in rented_users if u.rent_status == "expired")
     rented_suspended = sum(1 for u in rented_users if u.rent_status == "suspended")
+    rented_revoked = sum(1 for u in rented_users if u.rent_status == "revoked")
+    waiting = sum(1 for u in users if _access_state(u) == "pending")
     rented_expiring_soon = sum(
         1 for u in rented_users
         if u.rent_status == "active" and (_rental_days_left(u) is not None and _rental_days_left(u) <= 3.0)
@@ -2557,6 +2922,8 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
         "rented_expiring_soon": rented_expiring_soon,
         "rented_expired": rented_expired,
         "rented_suspended": rented_suspended,
+        "rented_revoked": rented_revoked,
+        "accounts_waiting": waiting,
         "revenue_paid": revenue_paid,
         "revenue_unpaid": revenue_unpaid,
         "pending_rent_requests": pending_requests,
@@ -2589,6 +2956,8 @@ def admin_list_users(
             continue
         out = _user_to_out(u)
         out["annotation_count"] = int(counts.get(u.id, 0))
+        if filter == "pending" and out["access_state"] != "pending":
+            continue
         if filter == "active" and not out["is_active"]:
             continue
         if filter == "disabled" and out["is_active"]:
@@ -2603,6 +2972,36 @@ def admin_list_users(
             continue
         items.append(out)
     return {"total": len(items), "users": items}
+
+
+@app.get("/api/admin/access-policies")
+def admin_access_policies(_admin: UserDB = Depends(require_admin)):
+    """The policies and extra permissions the admin can choose from."""
+    return access_policy.catalog()
+
+
+@app.patch("/api/admin/users/{user_id}/access")
+def admin_set_access(
+    user_id: int,
+    body: AdminAccessUpdate,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    """Approve an account, or change what it may do. It takes effect with the account's next request."""
+    target = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if _is_admin(target):
+        raise HTTPException(status_code=400, detail="The admin account always has full access.")
+    change = _set_access(target, body.access_policy, body.access_extras)
+    if target.is_rented and body.access_policy != access_policy.NO_ACCESS:
+        _check_rental_setup(target)
+    db.commit()
+    db.refresh(target)
+    if change:
+        _log_activity(target.id, target.username, "admin.access", actor=admin.username, details=change)
+        _stop_jobs_without_access(target.id)
+    return _admin_user_out(db, target)
 
 
 @app.post("/api/admin/users", status_code=201)
@@ -2653,8 +3052,14 @@ def admin_create_user(
         rent_max_chars=body.rent_max_chars if (body.is_rented and body.rent_max_chars and body.rent_max_chars > 0) else None,
         rent_used_analyses=0,
         rent_used_chars=0,
+        rent_used_saves=0,
+        access_policy=access_policy.NO_ACCESS,
+        access_extras="[]",
         created_at=now.isoformat(),
     )
+    _set_access(new_user, body.access_policy, body.access_extras)
+    if new_user.is_rented:
+        _check_rental_setup(new_user)
     db.add(new_user)
     db.flush()
     if body.is_rented:
@@ -2668,6 +3073,7 @@ def admin_create_user(
     db.refresh(new_user)
     out = _user_to_out(new_user)
     out["annotation_count"] = 0
+    _log_activity(new_user.id, new_user.username, "admin.create_user", actor=admin.username, details=_access_text(new_user))
     return {"user": out, "generated_password": raw_password}
 
 
@@ -2681,6 +3087,7 @@ def admin_update_user(
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
+    before = (target.is_active, target.email)
     if target.id == admin.id:
         if body.is_active is False:
             raise HTTPException(status_code=400, detail="You cannot disable your own admin account.")
@@ -2708,9 +3115,12 @@ def admin_update_user(
         target.hashed_password = get_password_hash(body.new_password)
     db.commit()
     db.refresh(target)
-    out = _user_to_out(target)
-    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
-    return out
+    changed = [name for name, differs in (("enabled" if target.is_active else "disabled", target.is_active != before[0]),
+                                          ("email", target.email != before[1]), ("password", bool(body.new_password))) if differs]
+    if changed:                                     # which settings changed, never their values
+        _log_activity(target.id, target.username, "admin.update_user", actor=admin.username, details=", ".join(changed))
+    _stop_jobs_without_access(target.id)
+    return _admin_user_out(db, target)
 
 
 @app.delete("/api/admin/users/{user_id}")
@@ -2728,14 +3138,22 @@ def admin_delete_user(
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()
+    # Keep the record of what happened, but never attach it to a later account that gets the same number (SQLite can reuse it)
+    db.query(ActivityLogDB).filter(ActivityLogDB.user_id == user_id).update({ActivityLogDB.user_id: None}, synchronize_session=False)
+    deleted_name = target.username
     db.delete(target)
     db.commit()
+    with JOBS_LOCK:
+        for job in JOBS.values():
+            if job["user_id"] == user_id:
+                job["cancel"] = True
+    _log_activity(None, deleted_name, "admin.delete_user", actor=admin.username)
     for aid in ann_ids:
         try:
             ner_collection.delete_one({"annotation_id": aid})
         except PyMongoError as e:
             logger.warning(f"Failed deleting Mongo doc for annotation {aid}: {e}")
-    return {"message": f"User '{target.username}' deleted"}
+    return {"message": f"User '{deleted_name}' deleted"}
 
 
 @app.post("/api/admin/users/{user_id}/rent")
@@ -2781,6 +3199,9 @@ def admin_grant_or_renew_rent(
     if body.reset_usage:
         target.rent_used_analyses = 0
         target.rent_used_chars = 0
+        target.rent_used_saves = 0
+    change = _set_access(target, body.access_policy, body.access_extras)
+    _check_rental_setup(target)
 
     action = "renewed" if (was_rented and body.mode == "extend") else "granted"
     _log_rental(
@@ -2791,9 +3212,9 @@ def admin_grant_or_renew_rent(
     )
     db.commit()
     db.refresh(target)
-    out = _user_to_out(target)
-    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
-    return out
+    _log_activity(target.id, target.username, f"admin.rent_{action}", actor=admin.username, details=change)
+    _stop_jobs_without_access(target.id)
+    return _admin_user_out(db, target)
 
 
 @app.patch("/api/admin/users/{user_id}/rent")
@@ -2807,16 +3228,20 @@ def admin_update_rent(
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
 
+    if body.action not in (None, "revoke"):
+        raise HTTPException(status_code=400, detail="Unknown action.")
+    if not target.is_rented:
+        raise HTTPException(status_code=400, detail="This account is not a rented ID.")
     if body.action == "revoke":
-        target.is_rented = False
-        target.rent_status = "none"
+        # It stays a rented ID: turning it back into a normal account would remove its limits. Only a new rental opens it again.
+        target.rent_status = "revoked"
         target.rent_expires_at = None
         _log_rental(db, target, action="revoked", actor=admin.username, details=body.details or "Rental revoked by admin")
         db.commit()
         db.refresh(target)
-        out = _user_to_out(target)
-        out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
-        return out
+        _log_activity(target.id, target.username, "admin.rent_revoked", actor=admin.username)
+        _stop_jobs_without_access(target.id)
+        return _admin_user_out(db, target)
 
     log_action = "limits_updated"
     if body.rent_paid is not None:
@@ -2826,11 +3251,13 @@ def admin_update_rent(
         target.rent_amount = float(max(0.0, body.rent_amount))
         log_action = "payment_updated"
     if body.rent_status is not None:
-        if body.rent_status not in ("active", "suspended", "expired", "none"):
-            raise HTTPException(status_code=400, detail="Invalid rent_status")
+        if body.rent_status not in ("active", "suspended", "expired"):
+            raise HTTPException(status_code=400, detail="rent_status must be active, suspended or expired. Use 'revoke' to take the rental away.")
+        if body.rent_status == "active":
+            end = _parse_iso_dt(target.rent_expires_at)
+            if target.rent_status == "revoked" or end is None or end <= datetime.now(timezone.utc):
+                raise HTTPException(status_code=400, detail="This rental has ended. Use Rent / Renew to set a new end date.")
         target.rent_status = body.rent_status
-        if body.rent_status == "none":
-            target.is_rented = False
     if body.rent_max_analyses is not None:
         target.rent_max_analyses = body.rent_max_analyses if body.rent_max_analyses > 0 else None
     if body.rent_max_chars is not None:
@@ -2838,6 +3265,9 @@ def admin_update_rent(
     if body.reset_usage:
         target.rent_used_analyses = 0
         target.rent_used_chars = 0
+        target.rent_used_saves = 0
+    if body.rent_max_analyses is not None:
+        _check_rental_setup(target)                 # the limit cannot be removed
 
     _log_rental(
         db, target, action=log_action, actor=admin.username,
@@ -2846,9 +3276,9 @@ def admin_update_rent(
     )
     db.commit()
     db.refresh(target)
-    out = _user_to_out(target)
-    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
-    return out
+    _log_activity(target.id, target.username, f"admin.rent_{log_action}", actor=admin.username)
+    _stop_jobs_without_access(target.id)
+    return _admin_user_out(db, target)
 
 
 @app.get("/api/admin/rental-requests")
@@ -2886,7 +3316,10 @@ def admin_decide_rental_request(
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
 
+    if body.decision == "approved" and _is_admin(target):
+        raise HTTPException(status_code=400, detail="Admin accounts do not use ID rentals.")
     now = datetime.now(timezone.utc)
+    change = None
     req_row.status = body.decision
     req_row.admin_note = (body.admin_note or "").strip() or None
     req_row.reviewed_by = admin.username
@@ -2912,6 +3345,8 @@ def admin_decide_rental_request(
         max_c = body.rent_max_chars if body.rent_max_chars is not None else req_row.requested_max_chars
         target.rent_max_analyses = max_a if (max_a and max_a > 0) else None
         target.rent_max_chars = max_c if (max_c and max_c > 0) else None
+        change = _set_access(target, body.access_policy, body.access_extras)
+        _check_rental_setup(target)
         _log_rental(
             db, target, action="approved_request", actor=admin.username,
             duration_days=days, amount=target.rent_amount, paid=target.rent_paid,
@@ -2926,6 +3361,8 @@ def admin_decide_rental_request(
 
     db.commit()
     db.refresh(req_row)
+    _log_activity(target.id, target.username, f"admin.request_{body.decision}", actor=admin.username, ref_id=req_row.id, details=change)
+    _stop_jobs_without_access(target.id)
     return _rental_request_to_dict(req_row, target)
 
 
@@ -2942,6 +3379,9 @@ def admin_list_rental_logs(
         q = q.filter(RentalLogDB.user_id == user_id)
     logs = q.order_by(RentalLogDB.id.desc()).limit(limit).all()
     return {"logs": [_rental_log_to_dict(l) for l in logs]}
+
+
+ADMIN_PREVIEW_CHARS = 200
 
 
 @app.get("/api/admin/annotations")
@@ -2961,10 +3401,14 @@ def admin_list_annotations(
     rows = q.order_by(AnnotationDB.id.desc()).limit(limit).all()
     uids = list({r.user_id for r in rows if r.user_id is not None})
     users = {u.id: u.username for u in db.query(UserDB).filter(UserDB.id.in_(uids)).all()} if uids else {}
-    docs = _mongo_docs([r.id for r in rows])
     items = []
     for r in rows:
-        item = _build_review_response(r, docs.get(r.id))
-        item["username"] = users.get(r.user_id, "unknown")
-        items.append(item)
+        # A short preview only. Opening a user's full text will be a separate, logged action.
+        items.append({
+            "id": r.id, "username": users.get(r.user_id, "unknown"),
+            "original_text": (r.original_text or "")[:ADMIN_PREVIEW_CHARS],
+            "translated_text": (r.translated_text or "")[:ADMIN_PREVIEW_CHARS] or None,
+            "source_lang": r.source_lang or "en", "target_lang": r.target_lang or "fr",
+            "review_status": r.review_status or "pending",
+        })
     return {"items": items}

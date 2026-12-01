@@ -20,7 +20,7 @@ const SIDEBAR_COLLAPSED = 0;
 
 // ── Inner app (wrapped by AuthProvider) ────────────────────────────────────
 function AppInner() {
-  const { token, user, logout, isLoading } = useAuth();
+  const { token, user, logout, can, isLoading } = useAuth();
   const [activeTab, setActiveTab] = useState<Tab>('annotate');
   const [showRegister, setShowRegister] = useState(false);
   const { width } = useWindowDimensions();
@@ -40,19 +40,19 @@ function AppInner() {
   const toggleSidebar = () => setSidebarOpen((v) => !v);
 
   const navItems = useMemo(() => {
-    const base: { key: Tab; label: string; letter: string }[] = [
-      { key: 'annotate', label: 'Annotate',    letter: 'A' },
-      { key: 'history',  label: 'History',     letter: 'H' },
-      { key: 'review',   label: 'Review',      letter: 'R' },
-      { key: 'rent',     label: 'ID Rent',     letter: 'I' },
-    ];
+    // Only what this account may use; "My Access" is always there
+    const base: { key: Tab; label: string; letter: string }[] = [];
+    if (can('ner.run') || can('translate.run')) base.push({ key: 'annotate', label: 'Annotate', letter: 'A' });
+    if (can('annotations.view')) base.push({ key: 'history', label: 'History', letter: 'H' });
+    if (can('annotations.edit')) base.push({ key: 'review', label: 'Review', letter: 'R' });
+    base.push({ key: 'rent', label: 'My Access', letter: 'M' });
     if (isAdmin) {
       base.push({ key: 'admin', label: 'Admin Panel', letter: 'P' });
     }
     return base;
-  }, [isAdmin]);
+  }, [isAdmin, can]);
 
-  const currentTab: Tab = activeTab === 'admin' && !isAdmin ? 'annotate' : activeTab;
+  const currentTab: Tab = navItems.some((item) => item.key === activeTab) ? activeTab : navItems[0].key;
 
   // Loading state while AsyncStorage hydrates
   if (isLoading) {
@@ -79,7 +79,7 @@ function AppInner() {
     annotate: { title: 'Annotate & Translate', sub: 'Upload documents or paste text, detect entities, translate and verify output' },
     history:  { title: 'Annotation History', sub: 'Browse, search and export your saved annotations' },
     review:   { title: 'Human Verification Queue', sub: 'Review, edit and approve or reject saved annotations' },
-    rent:     { title: 'ID Rent & Quota', sub: 'Check your rented ID validity, usage limits and request renewals' },
+    rent:     { title: 'My Access & ID Rent', sub: 'See what your account can do, your rental limits, and request a rental or renewal' },
     admin:    { title: 'Admin Panel', sub: 'Manage user accounts, generate rental IDs, approve requests and view logs' },
   };
 
@@ -150,6 +150,16 @@ function AppInner() {
         </View>
       </View>
 
+      {/* ACCESS STATE BANNER (waiting for approval, expired, suspended, revoked) */}
+      {user?.access_message ? (
+        <View style={styles.warningStrip}>
+          <Text style={styles.warningStripText}>{user.access_message}</Text>
+          <TouchableOpacity style={styles.warningStripBtn} onPress={() => setActiveTab('rent')}>
+            <Text style={styles.warningStripBtnText}>My Access</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {/* EXPIRY / QUOTA WARNING BANNER */}
       {user?.rent_warning ? (
         <View style={styles.warningStrip}>
@@ -196,7 +206,10 @@ function AppInner() {
                     {user?.username || 'Connected'}
                   </Text>
                   <Text style={styles.sidebarFooterSub} numberOfLines={1}>
-                    {isAdmin ? 'Administrator' : user?.is_rented ? `Rented · ${user.rent_days_left ?? 0}d left` : 'Standard Account'}
+                    {isAdmin ? 'Administrator'
+                      : user?.access_state !== 'active' ? (user?.access_state || 'pending').toUpperCase()
+                      : user?.is_rented ? `Rented · ${user.rent_days_left ?? 0}d left`
+                      : user?.access_policy_label || 'Standard Account'}
                   </Text>
                 </View>
               </View>

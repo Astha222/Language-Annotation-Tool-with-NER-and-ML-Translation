@@ -197,7 +197,7 @@ def test_approving_a_request_for_too_many_days_is_refused_and_changes_nothing(cl
     r = client.post(url, json={"decision": "approved", "duration_days": 99_999_999}, headers=admin)
     assert r.status_code == 400 and "3650" in r.json()["detail"]
     assert client.get("/api/auth/me", headers=auth).json()["is_rented"] is False
-    assert client.post(url, json={"decision": "approved", "duration_days": 3650}, headers=admin).status_code == 200
+    assert client.post(url, json={"decision": "approved", "duration_days": 3650, "rent_max_analyses": 5}, headers=admin).status_code == 200
 
 
 def test_two_ner_models_stay_loaded_by_default(main_module, monkeypatch):

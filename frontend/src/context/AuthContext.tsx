@@ -21,6 +21,13 @@ export interface AuthUser {
   rent_max_chars?: number | null;
   rent_used_analyses?: number;
   rent_used_chars?: number;
+  access_policy?: string;
+  access_policy_label?: string;
+  access_extras?: string[];
+  access_state?: 'active' | 'pending' | 'expired' | 'suspended' | 'revoked' | 'disabled';
+  access_message?: string | null;
+  permissions?: string[];
+  can_request_rental?: boolean;
   created_at?: string | null;
 }
 
@@ -30,6 +37,7 @@ interface AuthContextType {
   login: (token: string, user: AuthUser) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
+  can: (permission: string) => boolean;
   isLoading: boolean;
 }
 
@@ -90,6 +98,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await AsyncStorage.setItem('auth_user', JSON.stringify(newUser));
   };
 
+  // Only decides what the page shows. The server checks every request itself.
+  const can = useCallback((permission: string) => !!user?.permissions?.includes(permission), [user]);
+
+  // A refused request (403) can mean that the admin changed this account's access: load it again, so the page shows what is allowed now
+  useEffect(() => {
+    if (!token) return;
+    const id = axios.interceptors.response.use(
+      (response) => response,
+      (error) => {
+        const url: string = error?.config?.url || '';
+        if (error?.response?.status === 403 && error?.config?.headers?.Authorization === `Bearer ${token}`
+            && !url.includes('/api/auth/')) {
+          refreshUserWithToken(token);
+        }
+        return Promise.reject(error);
+      }
+    );
+    return () => axios.interceptors.response.eject(id);
+  }, [token, refreshUserWithToken]);
+
   // Expired/invalid token: any 401 from an authenticated request logs the user out
   useEffect(() => {
     const id = axios.interceptors.response.use(
@@ -106,7 +134,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [token, logout]);
 
   return (
-    <AuthContext.Provider value={{ token, user, login, logout, refreshUser, isLoading }}>
+    <AuthContext.Provider value={{ token, user, login, logout, refreshUser, can, isLoading }}>
       {children}
     </AuthContext.Provider>
   );

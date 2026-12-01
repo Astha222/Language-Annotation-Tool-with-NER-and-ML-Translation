@@ -14,7 +14,7 @@ private history, and export everything.
 
 ## Contents
 
-[Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Configuration](#configuration) ·
+[Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Configuration](#configuration) · [Accounts and access](#accounts-and-access) ·
 [Changing or adding an NER model](#changing-or-adding-an-ner-model) · [Deploying](#deploying-backend-on-an-oracle-cloud-vm-frontend-on-vercel) · [Translation providers](#translation-providers) · [Documents](#documents) · [Accuracy](#accuracy) · [Project layout](#project-layout) ·
 [Development](#development) · [Known limitations](#known-limitations) · [License](#license)
 
@@ -27,7 +27,7 @@ private history, and export everything.
 | Language detection | Automatic, or choose the source language yourself |
 | Documents | Upload, extract text (PDF line-break repair included), analyse and translate as a background job |
 | History and export | Per-user history; export to JSON, CSV, Excel, TXT, XML or PDF |
-| Accounts | Registration, login (JWT), per-user data |
+| Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; rented IDs with limits |
 
 ## Requirements
 
@@ -49,7 +49,7 @@ cd backend
 python -m venv .venv
 source .venv/bin/activate            # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env                  # then edit .env: at least POSTGRES_URL (or SQLite) and JWT_SECRET
+cp .env.example .env                  # then edit .env: at least POSTGRES_URL (or SQLite), JWT_SECRET, ADMIN_USERNAME and ADMIN_PASSWORD
 python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
 # 2. frontend (new terminal)
@@ -58,15 +58,15 @@ npm install
 npx expo start --web --port 8081
 ```
 
-Open <http://localhost:8081>, register an account and try it. API docs: <http://localhost:8000/docs>.
+Open <http://localhost:8081> and log in as the admin (`ADMIN_USERNAME`). Other people can register, but the admin must approve each new account (see [Accounts and access](#accounts-and-access)). API docs: <http://localhost:8000/docs>.
 On Windows, `start-project.ps1` starts MongoDB/PostgreSQL checks, the backend and the frontend in one go.
 
 The first translation or entity request downloads its models and can take a few minutes; later requests are fast.
 While a step takes longer than 8 seconds, the page says so under the button.
 
 **With Docker (everything on one laptop):** `docker compose up --build` starts PostgreSQL, MongoDB, the backend (port 8000) and the frontend (port 8081).
-`backend/.env` is not used inside the containers; for Azure translation copy [`.env.example`](.env.example) to `.env` next to `docker-compose.yml` and
-put the key there. Without a key only the offline models translate, and the first request for each language downloads its model (1-2 minutes on a slow
+`backend/.env` is not used inside the containers: copy [`.env.example`](.env.example) to `.env` next to `docker-compose.yml` and set `ADMIN_USERNAME` and `ADMIN_PASSWORD`
+(without an admin nobody can approve accounts), and the key for Azure translation. Without a key only the offline models translate, and the first request for each language downloads its model (1-2 minutes on a slow
 connection; give Docker Desktop at least 6 GB of memory). This compose file publishes the databases and is for a laptop only; for a server use
 [`deploy/oracle/`](deploy/oracle/README.md).
 
@@ -85,6 +85,26 @@ Everything is set in `backend/.env`; [`backend/.env.example`](backend/.env.examp
 | `CORS_ORIGINS` | Browser origins allowed to call the API |
 
 Check which translators work from your machine: `cd backend && python check_translation.py`.
+
+## Accounts and access
+
+Every account has only the access the administrator gives it (least privilege). The server checks this on every request; the page only hides what is not allowed.
+
+* **Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` first** (see above). A new account can do nothing until the admin approves it
+  (Admin Panel > Users & IDs > *Waiting for approval* > *Approve...*), so without an admin nobody can use a new installation.
+* **Policies:** *Viewer* (for shared items, which come in a later version, so it shows nothing yet), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
+  reviewing and deleting own annotations). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
+  The rules are in [`backend/access_policy.py`](backend/access_policy.py).
+* **Upgrading:** accounts that already exist keep what they could do (Annotator with upload and export). Review them in the admin panel. An ID that was
+  revoked by an older version is stored as a normal account, so it keeps access too: check the rental log and set those accounts to *No access*. Back up the database first.
+* **Rented IDs** also have an end date, and an analysis limit if their policy allows NER or translation. Each successful NER or translation counts as one analysis, saved or not
+  (a document with both counts as two), and its characters count the same way. Usage is taken before the work starts, so requests sent at the same time
+  cannot pass the limit, and it is given back if the work fails or is cancelled. Each analysis can be saved once as a new entry.
+* **Expired** IDs can log in, see their status and ask for a renewal. **Suspended** and **revoked** IDs only see their status. A revoked ID opens again only with a new rental.
+  When the admin takes access away, that account's running document jobs stop.
+* **Activity log** (table `activity_logs`): who did what and when, with languages and sizes. It never stores text, results or file names. There is no page for it yet, and old rows are not deleted automatically.
+  Registration and *My Access* tell users what the admin can see. The admin's list of saved work shows previews of up to 200 characters.
+* **Export** is a feature that can be switched off, not copy protection: people can still copy what they are allowed to see.
 
 ## Changing or adding an NER model
 
