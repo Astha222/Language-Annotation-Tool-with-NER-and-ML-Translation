@@ -55,9 +55,7 @@ services:
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-1440}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8081,http://127.0.0.1:8081,http://localhost:8000,http://127.0.0.1:8000}
       HF_HOME: /root/.cache/huggingface
-      PRELOAD_MODELS: ${PRELOAD_MODELS:-ner_en,ner_hi,mt:en-hi}
-      NER_MAX_MODELS: ${NER_MAX_MODELS:-4}
-      LOCAL_MT_MAX_LOADED: ${LOCAL_MT_MAX_LOADED:-6}
+      PRELOAD_MODELS: ${PRELOAD_MODELS:-ner_en}
       TRANSLATION_PROVIDERS: ${TRANSLATION_PROVIDERS:-azure,local}
       LOCAL_INDICTRANS: ${LOCAL_INDICTRANS:-1}
       # Azure AI Translator (optional). backend/.env is NOT read inside the container (it holds Windows paths and is kept out of the image),
@@ -76,8 +74,8 @@ services:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/docs || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 6
-      start_period: 60s
+      retries: 5
+      start_period: 30s
     networks:
       - annotation-net
 
@@ -86,7 +84,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-http://localhost:8000}
+        EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-}
     container_name: annotation_frontend
     restart: unless-stopped
     depends_on:
