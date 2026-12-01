@@ -1,4 +1,6 @@
 """The pure-Python port of IndicTransToolkit's processor (no model involved)."""
+import unicodedata
+
 import pytest
 
 pytest.importorskip("indicnlp")
@@ -68,3 +70,33 @@ def test_hindi_path_runs_end_to_end(proc):
     assert pre[0].startswith("hin_Deva eng_Latn ")
     out = proc.postprocess_batch(["नरेंद्र मोदी नई दिल्ली में हैं ।"], "hin_Deva", maps)
     assert "नरेंद्र मोदी" in out[0]
+
+
+# Written as code points on purpose: typed letters can silently be "letter + nukta", which was never affected.
+PRECOMPOSED_NUKTA = {
+    "hin_Deva": [0x0929, 0x0931, 0x0934, *range(0x0958, 0x0960)],
+    "ben_Beng": [0x09DC, 0x09DD, 0x09DF],
+    "asm_Beng": [0x09DC, 0x09DD, 0x09DF],
+    "pan_Guru": [0x0A33, 0x0A36, 0x0A59, 0x0A5A, 0x0A5B, 0x0A5E],
+    "ory_Orya": [0x0B5C, 0x0B5D],
+}
+
+
+@pytest.mark.parametrize("tag, code", [(tag, code) for tag, codes in PRECOMPOSED_NUKTA.items() for code in codes],
+                         ids=lambda v: v if isinstance(v, str) else f"U+{v:04X}")
+def test_a_precomposed_nukta_letter_reaches_the_model_like_letter_plus_nukta(proc, tag, code):
+    letter = chr(code)
+    separate = unicodedata.normalize("NFD", letter)
+    assert len(letter) == 1 and len(separate) == 2                  # really two different spellings
+    one, two = (proc.preprocess_batch([text], tag, "eng_Latn")[0][0] for text in (letter, separate))
+    assert "\\" not in one and "u0" not in one, ascii(one)
+    assert one == two, (ascii(one), ascii(two))
+
+
+def test_every_normalizer_holds_its_own_one_character_nukta():
+    import indicnlp.normalize.indic_normalize as norm
+    classes = [c for c in vars(norm).values() if isinstance(c, type) and "NUKTA" in vars(c)]
+    assert len(classes) >= 5
+    for c in classes:                                               # a library update that adds a script with the bug fails here
+        assert len(c.NUKTA) == 1 and unicodedata.name(c.NUKTA).endswith("SIGN NUKTA"), (c.__name__, ascii(c.NUKTA))
+    assert len({c.NUKTA for c in classes}) == len(classes)          # each script has its own sign

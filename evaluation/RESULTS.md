@@ -669,6 +669,32 @@ English to X, the same 40 WMT24++ segments per language for both providers (rand
 Reading it: **offline translation is about as good as Azure for the Indian languages** (better in 6 of 9, clearly worse only for Bengali), so a deployment without an Azure key loses little quality. Azure failed on 2 Gujarati segments (scored as empty), which explains part of that gap. The price is speed: 7-34 characters per second here (the first group ran while only about 0.6 GB of RAM was free; Azure 300-700). A round trip of one sentence through each of the 11 languages (English -> X -> English) returned the meaning intact in every language, including Odia and Assamese.
 **Bug found and fixed on the way:** `indic-nlp-library-itt` 0.1.1 wrote the six characters `\u093C` instead of the nukta sign when normalising ऱ, ऩ, ऴ, क़ ..., so Marathi words such as शेतकऱ्यांची reached the model corrupted (and the Hindi precomposed nukta letters). Patched in `backend/indic_processor.py`, with a test.
 
+### Offline translation: the output limit, and into English (2026-12-01; `evaluation/check_mt_output_cap.py`)
+
+Since commit 2071bfb offline translation stops after min(400, max(64, 2.5 x input tokens)) new tokens ("cap") instead of 400. Paired check: the same 40 WMT24++ segments per direction (seed 0), same code and models (main 3308b89, beam 2; Bengali and Punjabi into English were run again after the nukta fix below), only the limit differs. The generation steps of every batch are counted; segments where a batch reached the cap were translated again with 400. For the others the two outputs are taken to be the same. That was checked by running both limits on all 80 French and Hindi segments (from English): 80 of 80 identical.
+
+| directions | segments | reached the cap | closest batch to the cap |
+|---|---|---|---|
+| English to fr, de, es, ru, zh, ar, ja, hi, mr, bn, gu, pa, ta, te, kn, ml | 640 | 0 | 86% (Russian), 81% (Japanese) |
+| hi, mr, bn, gu, pa, ta, te, kn, ml to English | 360 | 0 (before the nukta fix: 2, both Bengali) | 46% (Marathi) |
+
+* **The cap cut off no normal translation in this sample.** From English, chrF++ is the same with both limits, and within 0.2 of the latest earlier results in all 16 languages (zh, ar and ja compared with their WS1 values).
+* Before the nukta fix, 2 Bengali segments reached the cap. Both were repetition loops caused by the bug below, unusable with either limit (chrF++ 47.9 with the cap, 47.4 with 400). After the fix no segment reaches the cap.
+* Into English had not been measured before (cap, chrF++ / BLEU): hi 47.9 / 20.5, mr 58.9 / 34.0, bn 54.0 / 28.9, gu 59.9 / 36.4, pa 62.0 / 38.0, ta 53.8 / 27.2, te 55.7 / 30.3, kn 62.7 / 38.8, ml 56.3 / 31.3 (bn and pa after the nukta fix). The input is the human translation of an English text, which is usually easier than text written in that language, so do not compare these numbers with the from-English ones.
+* Not measured: French, German, Spanish, Russian, Chinese, Arabic and Japanese into English, translation between two non-English languages, Odia and Assamese (not in WMT24++), and batches of several texts (each segment here was one batch, as a document line can share a batch with longer ones). Speeds are not reported: the laptop went to sleep during some runs.
+
+**Bug found by this check and fixed (2026-12-01): nukta letters in Bengali, Assamese, Punjabi and Odia.** The M5 fix covered only Devanagari. In `indic-nlp-library-itt` 0.1.1 the Bengali, Gurmukhi, Oriya and Gujarati normalisers also hold the nukta as six characters of text (for example `\u09BC`), so the precomposed letters U+09DC, U+09DD, U+09DF (Bengali and Assamese), U+0A33, U+0A36, U+0A59, U+0A5A, U+0A5B, U+0A5E (Punjabi) and U+0B5C, U+0B5D (Odia) reached the model as escape text. Only offline translation from these languages was affected, including through English into a third language; Azure does not use this code. `backend/indic_processor.py` now sets the right sign for all five normalisers (Gujarati too, although no Gujarati character tested alone triggered the bug). Same 40 segments, with the cap:
+
+| direction | outputs with escape text, before -> after | chrF++ before -> after | BLEU before -> after |
+|---|---|---|---|
+| Bengali to English | 30 of 40 -> 0 | 47.9 -> **54.0** | 19.8 -> 28.9 |
+| Punjabi to English | 8 of 40 -> 0 | 61.3 -> 62.0 (within noise) | 36.4 -> 38.0 |
+
+The other 23 directions had no escape text in their outputs (920 segments). For the other 7 Indian languages into English (280 segments), the old and new code give identical model inputs (compared with `PYTHONHASHSEED` 0, 1 and 2). Assamese and Odia are covered by tests of every affected letter, but their translation quality was not measured.
+
+**Not fixed, older:** the numbers of the `<ID1>`, `<ID2>`, ... placeholders (numbers, links, e-mail addresses) come from iterating over a Python `set`, so they change between program starts. The same text can therefore give a different model input, and possibly a slightly different translation, after a restart. The effect on quality was not measured. Both limits for a segment were always run in the same process. The before/after runs above used different processes, so part of their score difference can come from this; the escape-text counts do not depend on it.
+
+
 ## Caveats
 
 * Small samples: differences under about 0.03 F1 or 2 chrF++ points are noise.
