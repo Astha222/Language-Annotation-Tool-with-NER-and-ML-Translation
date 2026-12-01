@@ -57,6 +57,7 @@ export default function LoginScreen({ onSwitchToRegister }: LoginScreenProps) {
         <TextInput
           style={styles.input}
           placeholder="Username"
+          placeholderTextColor="#a78bfa"
           value={username}
           onChangeText={setUsername}
           autoCapitalize="none"
@@ -65,6 +66,7 @@ export default function LoginScreen({ onSwitchToRegister }: LoginScreenProps) {
         <TextInput
           style={styles.input}
           placeholder="Password"
+          placeholderTextColor="#a78bfa"
           value={password}
           onChangeText={setPassword}
           secureTextEntry
@@ -125,10 +127,11 @@ const styles = StyleSheet.create({
     letterSpacing: 0.1,
   },
   headerSub: {
-    color: '#a78bfa',
+    color: '#8b7bb8',
     fontSize: 14,
     fontWeight: '500',
   },
+
   form: {
     backgroundColor: '#ffffff',
     borderRadius: 24,

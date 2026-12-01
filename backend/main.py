@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
-from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, func
+from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from pymongo import MongoClient
@@ -106,11 +106,56 @@ Base         = declarative_base()
 
 class UserDB(Base):
     __tablename__ = "users"
-    id              = Column(Integer, primary_key=True, index=True)
-    username        = Column(String, unique=True, index=True, nullable=False)
-    email           = Column(String, unique=True, index=True, nullable=False)
-    hashed_password = Column(String, nullable=False)
-    annotations     = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
+    id                  = Column(Integer, primary_key=True, index=True)
+    username            = Column(String, unique=True, index=True, nullable=False)
+    email               = Column(String, unique=True, index=True, nullable=False)
+    hashed_password     = Column(String, nullable=False)
+    role                = Column(String(20), default="user", nullable=False)   # "admin" | "user"
+    is_active           = Column(Boolean, default=True, nullable=False)
+    is_rented           = Column(Boolean, default=False, nullable=False)
+    rent_status         = Column(String(20), default="none", nullable=False)   # none | active | expired | suspended
+    rent_expires_at     = Column(String(50), nullable=True)
+    rent_amount         = Column(Float, default=0.0, nullable=False)
+    rent_paid           = Column(Boolean, default=False, nullable=False)
+    rent_plan_name      = Column(String(60), nullable=True)
+    rent_max_analyses   = Column(Integer, nullable=True)
+    rent_max_chars      = Column(Integer, nullable=True)
+    rent_used_analyses  = Column(Integer, default=0, nullable=False)
+    rent_used_chars     = Column(Integer, default=0, nullable=False)
+    created_at          = Column(String(50), nullable=True)
+    annotations         = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
+
+
+class RentalRequestDB(Base):
+    __tablename__ = "rental_requests"
+    id                     = Column(Integer, primary_key=True, index=True)
+    user_id                = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    requested_days         = Column(Integer, nullable=False, default=30)
+    plan_name              = Column(String(60), nullable=False, default="Standard 30D")
+    offered_amount         = Column(Float, nullable=False, default=0.0)
+    requested_max_analyses = Column(Integer, nullable=True)
+    requested_max_chars    = Column(Integer, nullable=True)
+    note                   = Column(Text, nullable=True)
+    status                 = Column(String(20), nullable=False, default="pending")  # pending | approved | rejected
+    admin_note             = Column(Text, nullable=True)
+    reviewed_by            = Column(String(100), nullable=True)
+    created_at             = Column(String(50), nullable=False)
+    reviewed_at            = Column(String(50), nullable=True)
+
+
+class RentalLogDB(Base):
+    __tablename__ = "rental_logs"
+    id            = Column(Integer, primary_key=True, index=True)
+    user_id       = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    username      = Column(String(100), nullable=False)
+    action        = Column(String(40), nullable=False)
+    actor         = Column(String(100), nullable=False)
+    duration_days = Column(Integer, nullable=True)
+    amount        = Column(Float, nullable=True)
+    paid          = Column(Boolean, nullable=True)
+    expires_at    = Column(String(50), nullable=True)
+    details       = Column(Text, nullable=True)
+    created_at    = Column(String(50), nullable=False)
 
 class AnnotationDB(Base):
     __tablename__ = "annotations"
@@ -156,20 +201,86 @@ _COLUMN_MIGRATIONS = [
     ("reviewed_by",   "VARCHAR(100)"),
     ("reviewed_at",   "VARCHAR(50)"),
 ]
+_USER_COLUMN_MIGRATIONS = [
+    ("role",               "VARCHAR(20) DEFAULT 'user'"),
+    ("is_active",          "BOOLEAN DEFAULT 1"),
+    ("is_rented",          "BOOLEAN DEFAULT 0"),
+    ("rent_status",        "VARCHAR(20) DEFAULT 'none'"),
+    ("rent_expires_at",    "VARCHAR(50)"),
+    ("rent_amount",        "FLOAT DEFAULT 0"),
+    ("rent_paid",          "BOOLEAN DEFAULT 0"),
+    ("rent_plan_name",     "VARCHAR(60)"),
+    ("rent_max_analyses",  "INTEGER"),
+    ("rent_max_chars",     "INTEGER"),
+    ("rent_used_analyses", "INTEGER DEFAULT 0"),
+    ("rent_used_chars",    "INTEGER DEFAULT 0"),
+    ("created_at",         "VARCHAR(50)"),
+]
+
+def _migrate_table(table: str, cols: list):
+    existing = [c["name"] for c in inspect(engine).get_columns(table)]
+    for name, ddl in cols:
+        if name not in existing:
+            with engine.connect() as conn:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+                conn.commit()
+            logger.info(f"Added {name} column to {table} table.")
+
 def _add_missing_columns():
     try:
-        existing = [c["name"] for c in inspect(engine).get_columns("annotations")]
-        for name, ddl in _COLUMN_MIGRATIONS:
-            if name not in existing:
-                with engine.connect() as conn:
-                    conn.execute(text(f"ALTER TABLE annotations ADD COLUMN {name} {ddl}"))
-                    conn.commit()
-                logger.info(f"Added {name} column to annotations table.")
+        _migrate_table("annotations", _COLUMN_MIGRATIONS)
+        _migrate_table("users", _USER_COLUMN_MIGRATIONS)
     except Exception as e:
         logger.warning(f"Migration check: {e}")
 
+def seed_admin_from_env():
+    """Create or promote the configured admin account from ADMIN_USERNAME / ADMIN_PASSWORD in .env."""
+    username = os.getenv("ADMIN_USERNAME", "").strip()
+    password = os.getenv("ADMIN_PASSWORD", "")
+    email    = os.getenv("ADMIN_EMAIL", "").strip().lower() or (f"{username}@annotationtool.local" if username else "")
+    if not username or not password:
+        return
+    if len(password) < 8 or len(password.encode("utf-8")) > 72:
+        logger.warning("ADMIN_PASSWORD must be 8-72 bytes; skipping admin seed.")
+        return
+    db = SessionLocal()
+    try:
+        existing = db.query(UserDB).filter(func.lower(UserDB.username) == username.lower()).first()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if existing:
+            changed = False
+            if existing.role != "admin":
+                existing.role = "admin"
+                changed = True
+            if not existing.is_active:
+                existing.is_active = True
+                changed = True
+            if changed:
+                db.commit()
+                logger.info(f"Promoted existing user '{existing.username}' to admin.")
+        else:
+            admin_user = UserDB(
+                username=username,
+                email=email,
+                hashed_password=get_password_hash(password),
+                role="admin",
+                is_active=True,
+                is_rented=False,
+                rent_status="none",
+                created_at=now_iso,
+            )
+            db.add(admin_user)
+            db.commit()
+            logger.info(f"Seeded admin user '{username}' from environment.")
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Admin seed failed: {e}")
+    finally:
+        db.close()
+
 Base.metadata.create_all(bind=engine)
 _add_missing_columns()
+seed_admin_from_env()
 
 # -------------------------------------------------------
 # MongoDB Setup
@@ -270,6 +381,7 @@ def configure_threads():
 
 @asynccontextmanager
 async def lifespan(_app):
+    seed_admin_from_env()
     configure_threads()
     await asyncio.to_thread(preload_models)         # requests are accepted only after this returns
     await asyncio.to_thread(recover_jobs)           # restart document jobs interrupted by the last shutdown (M6)
@@ -305,6 +417,139 @@ def get_db():
     finally:
         db.close()
 
+def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _log_rental(
+    db: Session,
+    user: UserDB,
+    action: str,
+    actor: str,
+    duration_days: Optional[int] = None,
+    amount: Optional[float] = None,
+    paid: Optional[bool] = None,
+    expires_at: Optional[str] = None,
+    details: Optional[str] = None,
+):
+    db.add(RentalLogDB(
+        user_id=user.id,
+        username=user.username,
+        action=action,
+        actor=actor,
+        duration_days=duration_days,
+        amount=amount,
+        paid=paid,
+        expires_at=expires_at,
+        details=details,
+        created_at=datetime.now(timezone.utc).isoformat(),
+    ))
+
+
+def _sync_user_rental_expiry(user: UserDB, db: Session) -> bool:
+    """Return True if this rented account is currently expired (marking active->expired in DB if needed)."""
+    if not user.is_rented:
+        return False
+    if user.rent_status == "expired":
+        return True
+    exp = _parse_iso_dt(user.rent_expires_at)
+    if user.rent_status == "active" and exp is not None and datetime.now(timezone.utc) >= exp:
+        user.rent_status = "expired"
+        _log_rental(
+            db, user, action="expired", actor="system",
+            expires_at=user.rent_expires_at,
+            details="Rental period ended automatically",
+        )
+        db.commit()
+        db.refresh(user)
+        return True
+    return False
+
+
+def _rental_days_left(user: UserDB) -> Optional[float]:
+    if not user.is_rented or not user.rent_expires_at:
+        return None
+    exp = _parse_iso_dt(user.rent_expires_at)
+    if exp is None:
+        return None
+    secs = (exp - datetime.now(timezone.utc)).total_seconds()
+    return round(max(0.0, secs / 86400.0), 1)
+
+
+def _rental_warning(user: UserDB, days_left: Optional[float]) -> Optional[str]:
+    if not user.is_rented:
+        return None
+    if user.rent_status == "active" and days_left is not None and days_left <= 3.0:
+        if days_left < 1.0:
+            return "Your rented ID expires in less than 24 hours. Request a renewal to avoid interruption."
+        d = int(round(days_left))
+        return f"Your rented ID expires in {d} day{'s' if d != 1 else ''}. Request a renewal soon."
+    if user.rent_status == "active" and user.rent_max_analyses:
+        rem = user.rent_max_analyses - (user.rent_used_analyses or 0)
+        if rem <= max(2, int(user.rent_max_analyses * 0.1)):
+            return f"Only {max(0, rem)} analyses remaining in your rental quota."
+    return None
+
+
+def _user_to_out(user: UserDB) -> dict:
+    days_left = _rental_days_left(user)
+    return {
+        "id": user.id,
+        "username": user.username,
+        "email": user.email,
+        "role": user.role or "user",
+        "is_active": bool(user.is_active if user.is_active is not None else True),
+        "is_rented": bool(user.is_rented),
+        "rent_status": user.rent_status or "none",
+        "rent_expires_at": user.rent_expires_at,
+        "rent_days_left": days_left,
+        "rent_warning": _rental_warning(user, days_left),
+        "rent_amount": float(user.rent_amount or 0.0),
+        "rent_paid": bool(user.rent_paid),
+        "rent_plan_name": user.rent_plan_name,
+        "rent_max_analyses": user.rent_max_analyses,
+        "rent_max_chars": user.rent_max_chars,
+        "rent_used_analyses": int(user.rent_used_analyses or 0),
+        "rent_used_chars": int(user.rent_used_chars or 0),
+        "created_at": user.created_at,
+    }
+
+
+def _check_rental_quota(user: UserDB, chars: int = 0, need_analysis: bool = False):
+    if not user.is_rented or (user.role or "user") == "admin":
+        return
+    if user.rent_max_analyses and user.rent_max_analyses > 0 and need_analysis:
+        used = int(user.rent_used_analyses or 0)
+        if used >= user.rent_max_analyses:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Rental analysis quota reached ({used}/{user.rent_max_analyses}). Please contact admin to renew or upgrade.",
+            )
+    if user.rent_max_chars and user.rent_max_chars > 0 and chars > 0:
+        used_c = int(user.rent_used_chars or 0)
+        if used_c + chars > user.rent_max_chars:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Rental character quota reached ({used_c:,}/{user.rent_max_chars:,} chars). Please contact admin to upgrade.",
+            )
+
+
+def _consume_rental_quota(user: UserDB, db: Session, chars: int = 0, analyses: int = 0):
+    if not user.is_rented or (user.role or "user") == "admin":
+        return
+    if analyses:
+        user.rent_used_analyses = int(user.rent_used_analyses or 0) + analyses
+    if chars:
+        user.rent_used_chars = int(user.rent_used_chars or 0) + chars
+    db.commit()
+
+
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> UserDB:
     exc = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -321,7 +566,19 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     user = db.query(UserDB).filter(UserDB.username == username).first()
     if not user:
         raise exc
+    if user.is_active is False:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been disabled by an administrator.")
+    if user.is_rented and (user.role or "user") != "admin":
+        if _sync_user_rental_expiry(user, db) or user.rent_status in ("expired", "suspended"):
+            msg = "Your rented ID has expired. Please contact the administrator to renew." if user.rent_status == "expired" else "Your rented ID is currently suspended."
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
     return user
+
+
+def require_admin(current_user: UserDB = Depends(get_current_user)) -> UserDB:
+    if (current_user.role or "user") != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
+    return current_user
 
 # -------------------------------------------------------
 # Pydantic Models
@@ -346,6 +603,21 @@ class UserOut(BaseModel):
     id: int
     username: str
     email: str
+    role: str = "user"
+    is_active: bool = True
+    is_rented: bool = False
+    rent_status: str = "none"
+    rent_expires_at: Optional[str] = None
+    rent_days_left: Optional[float] = None
+    rent_warning: Optional[str] = None
+    rent_amount: float = 0.0
+    rent_paid: bool = False
+    rent_plan_name: Optional[str] = None
+    rent_max_analyses: Optional[int] = None
+    rent_max_chars: Optional[int] = None
+    rent_used_analyses: int = 0
+    rent_used_chars: int = 0
+    created_at: Optional[str] = None
     class Config:
         from_attributes = True
 
@@ -382,6 +654,10 @@ class AnnotationResponse(BaseModel):
     target_lang:     Optional[str] = "fr"
     source_name:     Optional[str] = None
     truncated:       bool = False        # True when a list view clipped very long text/entities
+    review_status:   str = "pending"
+    review_notes:    Optional[str] = None
+    reviewed_by:     Optional[str] = None
+    reviewed_at:     Optional[str] = None
     class Config:
         from_attributes = True
 
@@ -986,6 +1262,10 @@ def _build_response(row: AnnotationDB, mongo_doc, clip: bool = False) -> Annotat
         target_lang     = row.target_lang or "fr",
         source_name     = row.source_name,
         truncated       = truncated,
+        review_status   = getattr(row, "review_status", None) or "pending",
+        review_notes    = getattr(row, "review_notes", None),
+        reviewed_by     = getattr(row, "reviewed_by", None),
+        reviewed_at     = getattr(row, "reviewed_at", None),
     )
 
 def _store_annotation(db: Session, user_id: int, original: str, translated: Optional[str], ner_tags: list,
@@ -1092,6 +1372,11 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
         username        = username,
         email           = email,
         hashed_password = get_password_hash(user.password),
+        role            = "user",
+        is_active       = True,
+        is_rented       = False,
+        rent_status     = "none",
+        created_at      = datetime.now(timezone.utc).isoformat(),
     )
     db.add(new_user)
     try:
@@ -1100,7 +1385,7 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=400, detail="Username or email already registered")
     db.refresh(new_user)
-    return new_user
+    return _user_to_out(new_user)
 
 @app.post("/api/auth/login", response_model=Token)
 def login_user(user: UserLogin, db: Session = Depends(get_db)):
@@ -1111,11 +1396,20 @@ def login_user(user: UserLogin, db: Session = Depends(get_db)):
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if db_user.is_active is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your account has been disabled by an administrator.",
+        )
+    if db_user.is_rented and (db_user.role or "user") != "admin":
+        if _sync_user_rental_expiry(db_user, db) or db_user.rent_status in ("expired", "suspended"):
+            msg = "Your rented ID has expired. Please contact the administrator to renew." if db_user.rent_status == "expired" else "Your rented ID is currently suspended."
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
     return {"access_token": create_access_token({"sub": db_user.username}), "token_type": "bearer"}
 
 @app.get("/api/auth/me", response_model=UserOut)
 def get_me(current_user: UserDB = Depends(get_current_user)):
-    return current_user
+    return _user_to_out(current_user)
 
 # ── Language Detection ───────────────────────────────────
 
@@ -1132,6 +1426,7 @@ def perform_ner(req: TextRequest, current_user: UserDB = Depends(get_current_use
     t_start = time.perf_counter()
     try:
         _check_length(req.text)
+        _check_rental_quota(current_user, chars=len(req.text), need_analysis=True)
         t_detect = 0.0
         if req.lang and req.lang != "auto":
             lang = normalize_lang(req.lang)
@@ -1168,6 +1463,7 @@ def translate(req: TranslationRequest, current_user: UserDB = Depends(get_curren
     t_start = time.perf_counter()
     try:
         _check_length(req.text)
+        _check_rental_quota(current_user, chars=len(req.text), need_analysis=True)
         t_detect = 0.0
         if req.source_lang and req.source_lang != "auto":
             src = req.source_lang
@@ -1210,6 +1506,7 @@ def save_annotation(
         db, current_user.id, annotation.original_text, annotation.translated_text, ner_tags,
         annotation.source_lang or "en", annotation.target_lang or "fr", annotation.source_name,
     )
+    _consume_rental_quota(current_user, db, chars=len(annotation.original_text or ""), analyses=1)
     return _build_response(row, mongo_doc)
 
 @app.get("/api/annotations", response_model=List[AnnotationResponse])
@@ -1946,7 +2243,7 @@ def _own_job(job_id: str, user_id: int) -> dict:
     return job
 
 @app.post("/api/documents/{doc_id}/analyze", status_code=202)
-def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, current_user: UserDB = Depends(get_current_user)):
+def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
     meta, _ = _load_doc(doc_id, current_user.id)
     mode = (req.mode or "both").lower().strip()
     if mode not in ("ner", "translate", "both"):
@@ -1954,6 +2251,8 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, current_user: Use
     target_lang = (req.target_lang or "").strip()
     if mode in ("translate", "both") and not target_lang:
         raise HTTPException(status_code=400, detail="Choose a target language for translation.")
+    doc_chars = int(meta.get("chars") or 0)
+    _check_rental_quota(current_user, chars=doc_chars, need_analysis=True)
     with JOBS_LOCK:
         if any(j["user_id"] == current_user.id and j["status"] in ("queued", "running") for j in JOBS.values()):
             raise HTTPException(status_code=409, detail="A document is already being processed. Wait for it or cancel it first.")
@@ -1964,6 +2263,7 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, current_user: Use
             "status": "queued", "stage": "Queued", "progress": 0.0, "cancel": False,
             "error": None, "warnings": [], "result": None, "created": time.time(), "attempts": 1,
         }
+    _consume_rental_quota(current_user, db, chars=doc_chars, analyses=1)
     _save_job(JOBS[job_id], force=True)
     threading.Thread(target=_run_document_job, args=(job_id,), daemon=True, name=f"doc-job-{job_id[:6]}").start()
     return {"job_id": job_id}
@@ -1996,3 +2296,602 @@ def cancel_job(job_id: str, current_user: UserDB = Depends(get_current_user)):
             return {"message": "This job is not running."}
         live["cancel"] = True
     return {"message": "Cancelling"}
+
+
+# =======================================================
+# ID RENT (user-facing) & ADMIN PANEL endpoints
+# =======================================================
+
+class RentalRequestCreate(BaseModel):
+    requested_days:         int = 30
+    plan_name:              str = "Standard 30 Days"
+    offered_amount:         float = 0.0
+    requested_max_analyses: Optional[int] = None
+    requested_max_chars:    Optional[int] = None
+    note:                   Optional[str] = None
+
+
+class AdminCreateUser(BaseModel):
+    username:          str
+    email:             Optional[str] = None
+    password:          Optional[str] = None
+    role:              str = "user"
+    is_rented:         bool = False
+    duration_days:     int = 30
+    plan_name:         Optional[str] = "Standard 30 Days"
+    rent_amount:       float = 0.0
+    rent_paid:         bool = False
+    rent_max_analyses: Optional[int] = None
+    rent_max_chars:    Optional[int] = None
+
+
+class AdminUserUpdate(BaseModel):
+    is_active:    Optional[bool] = None
+    role:         Optional[str] = None
+    email:        Optional[str] = None
+    new_password: Optional[str] = None
+
+
+class AdminRentGrant(BaseModel):
+    duration_days:     int = 30
+    mode:              str = "set"          # "set" | "extend"
+    plan_name:         Optional[str] = None
+    rent_amount:       Optional[float] = None
+    rent_paid:         Optional[bool] = None
+    rent_max_analyses: Optional[int] = None
+    rent_max_chars:    Optional[int] = None
+    reset_usage:       bool = False
+    details:           Optional[str] = None
+
+
+class AdminRentPatch(BaseModel):
+    action:            Optional[str] = None  # "revoke" | None
+    rent_status:       Optional[str] = None  # "active" | "suspended" | "expired" | "none"
+    rent_paid:         Optional[bool] = None
+    rent_amount:       Optional[float] = None
+    rent_max_analyses: Optional[int] = None
+    rent_max_chars:    Optional[int] = None
+    reset_usage:       bool = False
+    details:           Optional[str] = None
+
+
+class AdminRentalDecision(BaseModel):
+    decision:          str                   # "approved" | "rejected"
+    duration_days:     Optional[int] = None
+    plan_name:         Optional[str] = None
+    rent_amount:       Optional[float] = None
+    rent_paid:         Optional[bool] = None
+    rent_max_analyses: Optional[int] = None
+    rent_max_chars:    Optional[int] = None
+    admin_note:        Optional[str] = None
+
+
+def _sync_all_active_rentals(db: Session):
+    active_rented = db.query(UserDB).filter(UserDB.is_rented == True, UserDB.rent_status == "active").all()
+    for u in active_rented:
+        _sync_user_rental_expiry(u, db)
+
+
+def _rental_request_to_dict(r: RentalRequestDB, user: Optional[UserDB] = None) -> dict:
+    return {
+        "id": r.id,
+        "user_id": r.user_id,
+        "username": user.username if user else None,
+        "email": user.email if user else None,
+        "requested_days": r.requested_days,
+        "plan_name": r.plan_name,
+        "offered_amount": float(r.offered_amount or 0.0),
+        "requested_max_analyses": r.requested_max_analyses,
+        "requested_max_chars": r.requested_max_chars,
+        "note": r.note,
+        "status": r.status,
+        "admin_note": r.admin_note,
+        "reviewed_by": r.reviewed_by,
+        "created_at": r.created_at,
+        "reviewed_at": r.reviewed_at,
+    }
+
+
+def _rental_log_to_dict(log: RentalLogDB) -> dict:
+    return {
+        "id": log.id,
+        "user_id": log.user_id,
+        "username": log.username,
+        "action": log.action,
+        "actor": log.actor,
+        "duration_days": log.duration_days,
+        "amount": log.amount,
+        "paid": log.paid,
+        "expires_at": log.expires_at,
+        "details": log.details,
+        "created_at": log.created_at,
+    }
+
+
+@app.get("/api/rental/status")
+def get_my_rental_status(db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    reqs = (
+        db.query(RentalRequestDB)
+        .filter(RentalRequestDB.user_id == current_user.id)
+        .order_by(RentalRequestDB.id.desc())
+        .limit(20)
+        .all()
+    )
+    return {
+        "account": _user_to_out(current_user),
+        "requests": [_rental_request_to_dict(r, current_user) for r in reqs],
+    }
+
+
+@app.post("/api/rental/request", status_code=201)
+def create_rental_request(
+    req: RentalRequestCreate,
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(get_current_user),
+):
+    if req.requested_days < 1 or req.requested_days > 3650:
+        raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
+    if req.offered_amount < 0:
+        raise HTTPException(status_code=400, detail="Amount cannot be negative.")
+    existing_pending = db.query(RentalRequestDB).filter(
+        RentalRequestDB.user_id == current_user.id,
+        RentalRequestDB.status == "pending",
+    ).first()
+    if existing_pending:
+        raise HTTPException(status_code=400, detail="You already have a pending ID rent request.")
+    row = RentalRequestDB(
+        user_id=current_user.id,
+        requested_days=req.requested_days,
+        plan_name=(req.plan_name or f"{req.requested_days} Days").strip()[:60],
+        offered_amount=float(req.offered_amount or 0.0),
+        requested_max_analyses=req.requested_max_analyses if (req.requested_max_analyses and req.requested_max_analyses > 0) else None,
+        requested_max_chars=req.requested_max_chars if (req.requested_max_chars and req.requested_max_chars > 0) else None,
+        note=(req.note or "").strip() or None,
+        status="pending",
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _rental_request_to_dict(row, current_user)
+
+
+@app.get("/api/admin/overview")
+def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    _sync_all_active_rentals(db)
+    users = db.query(UserDB).all()
+    total_users = len(users)
+    active_users = sum(1 for u in users if u.is_active is not False)
+    disabled_users = total_users - active_users
+    admin_users = sum(1 for u in users if (u.role or "user") == "admin")
+    rented_users = [u for u in users if u.is_rented]
+    rented_active = sum(1 for u in rented_users if u.rent_status == "active")
+    rented_expired = sum(1 for u in rented_users if u.rent_status == "expired")
+    rented_suspended = sum(1 for u in rented_users if u.rent_status == "suspended")
+    rented_expiring_soon = sum(
+        1 for u in rented_users
+        if u.rent_status == "active" and (_rental_days_left(u) is not None and _rental_days_left(u) <= 3.0)
+    )
+    revenue_paid = round(sum(float(u.rent_amount or 0.0) for u in rented_users if u.rent_paid), 2)
+    revenue_unpaid = round(sum(float(u.rent_amount or 0.0) for u in rented_users if not u.rent_paid), 2)
+    pending_requests = db.query(RentalRequestDB).filter(RentalRequestDB.status == "pending").count()
+    total_annotations = db.query(AnnotationDB).count()
+    pending_reviews = db.query(AnnotationDB).filter(AnnotationDB.review_status == "pending").count()
+    approved_reviews = db.query(AnnotationDB).filter(AnnotationDB.review_status == "approved").count()
+    rejected_reviews = db.query(AnnotationDB).filter(AnnotationDB.review_status == "rejected").count()
+    with JOBS_LOCK:
+        jobs_running = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
+    return {
+        "total_users": total_users,
+        "active_users": active_users,
+        "disabled_users": disabled_users,
+        "admin_users": admin_users,
+        "rented_active": rented_active,
+        "rented_expiring_soon": rented_expiring_soon,
+        "rented_expired": rented_expired,
+        "rented_suspended": rented_suspended,
+        "revenue_paid": revenue_paid,
+        "revenue_unpaid": revenue_unpaid,
+        "pending_rent_requests": pending_requests,
+        "total_annotations": total_annotations,
+        "annotations_pending_review": pending_reviews,
+        "annotations_approved": approved_reviews,
+        "annotations_rejected": rejected_reviews,
+        "jobs_running": jobs_running,
+    }
+
+
+@app.get("/api/admin/users")
+def admin_list_users(
+    search: str = "",
+    filter: str = "all",
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(require_admin),
+):
+    _sync_all_active_rentals(db)
+    users = db.query(UserDB).order_by(UserDB.id.desc()).all()
+    counts = dict(
+        db.query(AnnotationDB.user_id, func.count(AnnotationDB.id))
+        .group_by(AnnotationDB.user_id)
+        .all()
+    )
+    q = search.strip().lower()
+    items = []
+    for u in users:
+        if q and q not in u.username.lower() and q not in u.email.lower():
+            continue
+        out = _user_to_out(u)
+        out["annotation_count"] = int(counts.get(u.id, 0))
+        if filter == "active" and not out["is_active"]:
+            continue
+        if filter == "disabled" and out["is_active"]:
+            continue
+        if filter == "rented" and not out["is_rented"]:
+            continue
+        if filter == "expiring" and not (out["is_rented"] and out["rent_status"] == "active" and out["rent_days_left"] is not None and out["rent_days_left"] <= 3.0):
+            continue
+        if filter == "expired" and not (out["is_rented"] and out["rent_status"] == "expired"):
+            continue
+        if filter == "admins" and out["role"] != "admin":
+            continue
+        items.append(out)
+    return {"total": len(items), "users": items}
+
+
+@app.post("/api/admin/users", status_code=201)
+def admin_create_user(
+    body: AdminCreateUser,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    username = body.username.strip()
+    if not _USERNAME_RE.match(username):
+        raise HTTPException(status_code=400, detail="Username must be 3-30 characters: letters, numbers, . _ -")
+    email = (body.email or f"{username.lower()}@rented.local").strip().lower()
+    if len(email) > 254 or not _EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="Please enter a valid email address")
+    if body.role not in ("user", "admin"):
+        raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
+    raw_password = body.password if (body.password and body.password.strip()) else secrets.token_urlsafe(9)
+    if len(raw_password) < 8 or len(raw_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password must be 8-72 bytes")
+    existing = db.query(UserDB).filter(
+        (func.lower(UserDB.username) == username.lower()) | (func.lower(UserDB.email) == email)
+    ).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Username or email already exists")
+
+    now = datetime.now(timezone.utc)
+    expires_at = None
+    if body.is_rented:
+        if body.duration_days < 1 or body.duration_days > 3650:
+            raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
+        expires_at = (now + timedelta(days=body.duration_days)).isoformat()
+
+    new_user = UserDB(
+        username=username,
+        email=email,
+        hashed_password=get_password_hash(raw_password),
+        role=body.role,
+        is_active=True,
+        is_rented=bool(body.is_rented),
+        rent_status="active" if body.is_rented else "none",
+        rent_expires_at=expires_at,
+        rent_amount=float(body.rent_amount or 0.0) if body.is_rented else 0.0,
+        rent_paid=bool(body.rent_paid) if body.is_rented else False,
+        rent_plan_name=(body.plan_name or f"{body.duration_days} Days") if body.is_rented else None,
+        rent_max_analyses=body.rent_max_analyses if (body.is_rented and body.rent_max_analyses and body.rent_max_analyses > 0) else None,
+        rent_max_chars=body.rent_max_chars if (body.is_rented and body.rent_max_chars and body.rent_max_chars > 0) else None,
+        rent_used_analyses=0,
+        rent_used_chars=0,
+        created_at=now.isoformat(),
+    )
+    db.add(new_user)
+    db.flush()
+    if body.is_rented:
+        _log_rental(
+            db, new_user, action="generated", actor=admin.username,
+            duration_days=body.duration_days, amount=new_user.rent_amount,
+            paid=new_user.rent_paid, expires_at=expires_at,
+            details=f"Generated rental ID ({new_user.rent_plan_name})",
+        )
+    db.commit()
+    db.refresh(new_user)
+    out = _user_to_out(new_user)
+    out["annotation_count"] = 0
+    return {"user": out, "generated_password": raw_password}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(
+    user_id: int,
+    body: AdminUserUpdate,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    target = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if target.id == admin.id:
+        if body.is_active is False:
+            raise HTTPException(status_code=400, detail="You cannot disable your own admin account.")
+        if body.role is not None and body.role != "admin":
+            raise HTTPException(status_code=400, detail="You cannot remove your own admin role.")
+    if body.is_active is not None:
+        target.is_active = body.is_active
+    if body.role is not None:
+        if body.role not in ("user", "admin"):
+            raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
+        target.role = body.role
+    if body.email is not None:
+        email = body.email.strip().lower()
+        if len(email) > 254 or not _EMAIL_RE.match(email):
+            raise HTTPException(status_code=400, detail="Please enter a valid email address")
+        clash = db.query(UserDB).filter(func.lower(UserDB.email) == email, UserDB.id != user_id).first()
+        if clash:
+            raise HTTPException(status_code=400, detail="Email already in use")
+        target.email = email
+    if body.new_password is not None and body.new_password != "":
+        if len(body.new_password) < 8 or len(body.new_password.encode("utf-8")) > 72:
+            raise HTTPException(status_code=400, detail="Password must be 8-72 bytes")
+        target.hashed_password = get_password_hash(body.new_password)
+    db.commit()
+    db.refresh(target)
+    out = _user_to_out(target)
+    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
+    return out
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    if user_id == admin.id:
+        raise HTTPException(status_code=400, detail="You cannot delete your own admin account.")
+    target = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    ann_ids = [r[0] for r in db.query(AnnotationDB.id).filter(AnnotationDB.user_id == user_id).all()]
+    db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
+    db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
+    db.query(JobDB).filter(JobDB.user_id == user_id).delete()
+    db.delete(target)
+    db.commit()
+    for aid in ann_ids:
+        try:
+            ner_collection.delete_one({"annotation_id": aid})
+        except PyMongoError as e:
+            logger.warning(f"Failed deleting Mongo doc for annotation {aid}: {e}")
+    return {"message": f"User '{target.username}' deleted"}
+
+
+@app.post("/api/admin/users/{user_id}/rent")
+def admin_grant_or_renew_rent(
+    user_id: int,
+    body: AdminRentGrant,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    if body.duration_days < 1 or body.duration_days > 3650:
+        raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
+    target = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if (target.role or "user") == "admin":
+        raise HTTPException(status_code=400, detail="Admin accounts do not use ID rentals.")
+
+    now = datetime.now(timezone.utc)
+    was_rented = bool(target.is_rented)
+    base_dt = now
+    if body.mode == "extend" and target.rent_expires_at:
+        old_exp = _parse_iso_dt(target.rent_expires_at)
+        if old_exp and old_exp > now:
+            base_dt = old_exp
+    new_exp = (base_dt + timedelta(days=body.duration_days)).isoformat()
+
+    target.is_rented = True
+    target.is_active = True
+    target.rent_status = "active"
+    target.rent_expires_at = new_exp
+    if body.plan_name is not None:
+        target.rent_plan_name = body.plan_name.strip()[:60] or f"{body.duration_days} Days"
+    elif not target.rent_plan_name:
+        target.rent_plan_name = f"{body.duration_days} Days"
+    if body.rent_amount is not None:
+        target.rent_amount = float(max(0.0, body.rent_amount))
+    if body.rent_paid is not None:
+        target.rent_paid = body.rent_paid
+    if body.rent_max_analyses is not None:
+        target.rent_max_analyses = body.rent_max_analyses if body.rent_max_analyses > 0 else None
+    if body.rent_max_chars is not None:
+        target.rent_max_chars = body.rent_max_chars if body.rent_max_chars > 0 else None
+    if body.reset_usage:
+        target.rent_used_analyses = 0
+        target.rent_used_chars = 0
+
+    action = "renewed" if (was_rented and body.mode == "extend") else "granted"
+    _log_rental(
+        db, target, action=action, actor=admin.username,
+        duration_days=body.duration_days, amount=target.rent_amount,
+        paid=target.rent_paid, expires_at=new_exp,
+        details=body.details or f"{action.title()} for {body.duration_days} days ({target.rent_plan_name})",
+    )
+    db.commit()
+    db.refresh(target)
+    out = _user_to_out(target)
+    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
+    return out
+
+
+@app.patch("/api/admin/users/{user_id}/rent")
+def admin_update_rent(
+    user_id: int,
+    body: AdminRentPatch,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    target = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if body.action == "revoke":
+        target.is_rented = False
+        target.rent_status = "none"
+        target.rent_expires_at = None
+        _log_rental(db, target, action="revoked", actor=admin.username, details=body.details or "Rental revoked by admin")
+        db.commit()
+        db.refresh(target)
+        out = _user_to_out(target)
+        out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
+        return out
+
+    log_action = "limits_updated"
+    if body.rent_paid is not None:
+        target.rent_paid = body.rent_paid
+        log_action = "payment_updated"
+    if body.rent_amount is not None:
+        target.rent_amount = float(max(0.0, body.rent_amount))
+        log_action = "payment_updated"
+    if body.rent_status is not None:
+        if body.rent_status not in ("active", "suspended", "expired", "none"):
+            raise HTTPException(status_code=400, detail="Invalid rent_status")
+        target.rent_status = body.rent_status
+        if body.rent_status == "none":
+            target.is_rented = False
+    if body.rent_max_analyses is not None:
+        target.rent_max_analyses = body.rent_max_analyses if body.rent_max_analyses > 0 else None
+    if body.rent_max_chars is not None:
+        target.rent_max_chars = body.rent_max_chars if body.rent_max_chars > 0 else None
+    if body.reset_usage:
+        target.rent_used_analyses = 0
+        target.rent_used_chars = 0
+
+    _log_rental(
+        db, target, action=log_action, actor=admin.username,
+        amount=target.rent_amount, paid=target.rent_paid, expires_at=target.rent_expires_at,
+        details=body.details or f"Status: {target.rent_status}, Paid: {target.rent_paid}",
+    )
+    db.commit()
+    db.refresh(target)
+    out = _user_to_out(target)
+    out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == target.id).count()
+    return out
+
+
+@app.get("/api/admin/rental-requests")
+def admin_list_rental_requests(
+    status: str = "all",
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(require_admin),
+):
+    query = db.query(RentalRequestDB)
+    if status in ("pending", "approved", "rejected"):
+        query = query.filter(RentalRequestDB.status == status)
+    reqs = query.order_by(RentalRequestDB.id.desc()).limit(100).all()
+    user_ids = list({r.user_id for r in reqs})
+    users = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(user_ids)).all()} if user_ids else {}
+    return {"requests": [_rental_request_to_dict(r, users.get(r.user_id)) for r in reqs]}
+
+
+@app.post("/api/admin/rental-requests/{req_id}/decide")
+def admin_decide_rental_request(
+    req_id: int,
+    body: AdminRentalDecision,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    if body.decision not in ("approved", "rejected"):
+        raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
+    req_row = db.query(RentalRequestDB).filter(RentalRequestDB.id == req_id).first()
+    if not req_row:
+        raise HTTPException(status_code=404, detail="Rental request not found")
+    if req_row.status != "pending":
+        raise HTTPException(status_code=400, detail=f"Request is already {req_row.status}")
+    target = db.query(UserDB).filter(UserDB.id == req_row.user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    now = datetime.now(timezone.utc)
+    req_row.status = body.decision
+    req_row.admin_note = (body.admin_note or "").strip() or None
+    req_row.reviewed_by = admin.username
+    req_row.reviewed_at = now.isoformat()
+
+    if body.decision == "approved":
+        days = body.duration_days if (body.duration_days and body.duration_days > 0) else req_row.requested_days
+        base_dt = now
+        if target.is_rented and target.rent_status == "active" and target.rent_expires_at:
+            old_exp = _parse_iso_dt(target.rent_expires_at)
+            if old_exp and old_exp > now:
+                base_dt = old_exp
+        new_exp = (base_dt + timedelta(days=days)).isoformat()
+        target.is_rented = True
+        target.is_active = True
+        target.rent_status = "active"
+        target.rent_expires_at = new_exp
+        target.rent_plan_name = (body.plan_name or req_row.plan_name or f"{days} Days").strip()[:60]
+        target.rent_amount = float(body.rent_amount if body.rent_amount is not None else req_row.offered_amount or 0.0)
+        if body.rent_paid is not None:
+            target.rent_paid = body.rent_paid
+        max_a = body.rent_max_analyses if body.rent_max_analyses is not None else req_row.requested_max_analyses
+        max_c = body.rent_max_chars if body.rent_max_chars is not None else req_row.requested_max_chars
+        target.rent_max_analyses = max_a if (max_a and max_a > 0) else None
+        target.rent_max_chars = max_c if (max_c and max_c > 0) else None
+        _log_rental(
+            db, target, action="approved_request", actor=admin.username,
+            duration_days=days, amount=target.rent_amount, paid=target.rent_paid,
+            expires_at=new_exp, details=body.admin_note or f"Approved request #{req_row.id} for {days} days",
+        )
+    else:
+        _log_rental(
+            db, target, action="rejected_request", actor=admin.username,
+            duration_days=req_row.requested_days, amount=req_row.offered_amount,
+            details=body.admin_note or f"Rejected request #{req_row.id}",
+        )
+
+    db.commit()
+    db.refresh(req_row)
+    return _rental_request_to_dict(req_row, target)
+
+
+@app.get("/api/admin/rental-logs")
+def admin_list_rental_logs(
+    user_id: Optional[int] = None,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(require_admin),
+):
+    limit = max(1, min(limit, 300))
+    q = db.query(RentalLogDB)
+    if user_id is not None:
+        q = q.filter(RentalLogDB.user_id == user_id)
+    logs = q.order_by(RentalLogDB.id.desc()).limit(limit).all()
+    return {"logs": [_rental_log_to_dict(l) for l in logs]}
+
+
+@app.get("/api/admin/annotations")
+def admin_list_annotations(
+    review_status: str = "all",
+    user_id: Optional[int] = None,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    _admin: UserDB = Depends(require_admin),
+):
+    limit = max(1, min(limit, 200))
+    q = db.query(AnnotationDB)
+    if review_status in ("pending", "approved", "rejected"):
+        q = q.filter(AnnotationDB.review_status == review_status)
+    if user_id is not None:
+        q = q.filter(AnnotationDB.user_id == user_id)
+    rows = q.order_by(AnnotationDB.id.desc()).limit(limit).all()
+    uids = list({r.user_id for r in rows if r.user_id is not None})
+    users = {u.id: u.username for u in db.query(UserDB).filter(UserDB.id.in_(uids)).all()} if uids else {}
+    docs = _mongo_docs([r.id for r in rows])
+    items = []
+    for r in rows:
+        item = _build_review_response(r, docs.get(r.id))
+        item["username"] = users.get(r.user_id, "unknown")
+        items.append(item)
+    return {"items": items}

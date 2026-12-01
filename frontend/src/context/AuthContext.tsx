@@ -1,12 +1,35 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
+import { BACKEND_URL } from '../config';
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  email: string;
+  role?: string;
+  is_active?: boolean;
+  is_rented?: boolean;
+  rent_status?: string;
+  rent_expires_at?: string | null;
+  rent_days_left?: number | null;
+  rent_warning?: string | null;
+  rent_amount?: number;
+  rent_paid?: boolean;
+  rent_plan_name?: string | null;
+  rent_max_analyses?: number | null;
+  rent_max_chars?: number | null;
+  rent_used_analyses?: number;
+  rent_used_chars?: number;
+  created_at?: string | null;
+}
 
 interface AuthContextType {
   token: string | null;
-  user: { id: number; username: string; email: string } | null;
-  login: (token: string, user: any) => Promise<void>;
+  user: AuthUser | null;
+  login: (token: string, user: AuthUser) => Promise<void>;
   logout: () => Promise<void>;
+  refreshUser: () => Promise<void>;
   isLoading: boolean;
 }
 
@@ -14,34 +37,57 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(null);
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  const logout = useCallback(async () => {
+    setToken(null);
+    setUser(null);
+    await AsyncStorage.removeItem('auth_token');
+    await AsyncStorage.removeItem('auth_user');
+  }, []);
+
+  const refreshUserWithToken = useCallback(async (tok: string) => {
+    try {
+      const res = await axios.get(`${BACKEND_URL}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      setUser(res.data);
+      await AsyncStorage.setItem('auth_user', JSON.stringify(res.data));
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 401 || status === 403) {
+        await logout();
+      }
+    }
+  }, [logout]);
+
+  const refreshUser = useCallback(async () => {
+    if (token) {
+      await refreshUserWithToken(token);
+    }
+  }, [token, refreshUserWithToken]);
+
   useEffect(() => {
-    // Load token from storage on app start
     (async () => {
       try {
         const savedToken = await AsyncStorage.getItem('auth_token');
         const savedUser = await AsyncStorage.getItem('auth_user');
         if (savedToken) setToken(savedToken);
         if (savedUser) setUser(JSON.parse(savedUser));
+        if (savedToken) {
+          await refreshUserWithToken(savedToken);
+        }
       } catch {}
       setIsLoading(false);
     })();
-  }, []);
+  }, [refreshUserWithToken]);
 
-  const login = async (newToken: string, newUser: any) => {
+  const login = async (newToken: string, newUser: AuthUser) => {
     setToken(newToken);
     setUser(newUser);
     await AsyncStorage.setItem('auth_token', newToken);
     await AsyncStorage.setItem('auth_user', JSON.stringify(newUser));
-  };
-
-  const logout = async () => {
-    setToken(null);
-    setUser(null);
-    await AsyncStorage.removeItem('auth_token');
-    await AsyncStorage.removeItem('auth_user');
   };
 
   // Expired/invalid token: any 401 from an authenticated request logs the user out
@@ -57,10 +103,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     );
     return () => axios.interceptors.response.eject(id);
-  }, [token]);
+  }, [token, logout]);
 
   return (
-    <AuthContext.Provider value={{ token, user, login, logout, isLoading }}>
+    <AuthContext.Provider value={{ token, user, login, logout, refreshUser, isLoading }}>
       {children}
     </AuthContext.Provider>
   );

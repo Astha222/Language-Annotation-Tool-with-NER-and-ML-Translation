@@ -1,0 +1,1117 @@
+import React, { useState, useCallback, useEffect } from 'react';
+import {
+  View, Text, TouchableOpacity, StyleSheet, ScrollView,
+  TextInput, ActivityIndicator, Platform, Alert,
+} from 'react-native';
+import axios from 'axios';
+import { useAuth } from '../context/AuthContext';
+import { BACKEND_URL } from '../config';
+
+type AdminTab = 'users' | 'requests' | 'logs' | 'annotations';
+
+interface OverviewStats {
+  total_users: number;
+  active_users: number;
+  disabled_users: number;
+  admin_users: number;
+  rented_active: number;
+  rented_expiring_soon: number;
+  rented_expired: number;
+  rented_suspended: number;
+  revenue_paid: number;
+  revenue_unpaid: number;
+  pending_rent_requests: number;
+  total_annotations: number;
+  annotations_pending_review: number;
+  annotations_approved: number;
+  annotations_rejected: number;
+  jobs_running: number;
+}
+
+interface AdminUser {
+  id: number;
+  username: string;
+  email: string;
+  role: string;
+  is_active: boolean;
+  is_rented: boolean;
+  rent_status: string;
+  rent_expires_at: string | null;
+  rent_days_left: number | null;
+  rent_amount: number;
+  rent_paid: boolean;
+  rent_plan_name: string | null;
+  rent_max_analyses: number | null;
+  rent_max_chars: number | null;
+  rent_used_analyses: number;
+  rent_used_chars: number;
+  annotation_count: number;
+  created_at: string | null;
+}
+
+interface RentReq {
+  id: number;
+  user_id: number;
+  username: string | null;
+  email: string | null;
+  requested_days: number;
+  plan_name: string;
+  offered_amount: number;
+  requested_max_analyses: number | null;
+  requested_max_chars: number | null;
+  note: string | null;
+  status: string;
+  admin_note: string | null;
+  reviewed_by: string | null;
+  created_at: string;
+}
+
+interface RentLog {
+  id: number;
+  user_id: number;
+  username: string;
+  action: string;
+  actor: string;
+  duration_days: number | null;
+  amount: number | null;
+  paid: boolean | null;
+  expires_at: string | null;
+  details: string | null;
+  created_at: string;
+}
+
+const USER_FILTERS = [
+  { key: 'all',      label: 'All' },
+  { key: 'active',   label: 'Active' },
+  { key: 'disabled', label: 'Disabled' },
+  { key: 'rented',   label: 'Rented IDs' },
+  { key: 'expiring', label: 'Expiring ≤3d' },
+  { key: 'expired',  label: 'Expired' },
+  { key: 'admins',   label: 'Admins' },
+];
+
+const DURATION_PRESETS = [7, 15, 30, 90];
+
+export default function AdminScreen() {
+  const { token, user: currentAdmin } = useAuth();
+  const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
+
+  const [tab, setTab] = useState<AdminTab>('users');
+  const [overview, setOverview] = useState<OverviewStats | null>(null);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [requests, setRequests] = useState<RentReq[]>([]);
+  const [logs, setLogs] = useState<RentLog[]>([]);
+  const [annotations, setAnnotations] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const [search, setSearch] = useState('');
+  const [userFilter, setUserFilter] = useState('all');
+  const [reqFilter, setReqFilter] = useState('pending');
+  const [annFilter, setAnnFilter] = useState('all');
+
+  const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' | 'info' } | null>(null);
+  const [generatedCreds, setGeneratedCreds] = useState<{ username: string; password: string; plan: string } | null>(null);
+
+  // Create user / Generate Rental ID modal
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [cUsername, setCUsername] = useState('');
+  const [cEmail, setCEmail] = useState('');
+  const [cPassword, setCPassword] = useState('');
+  const [cRole, setCRole] = useState<'user' | 'admin'>('user');
+  const [cIsRented, setCIsRented] = useState(true);
+  const [cDays, setCDays] = useState('30');
+  const [cPlan, setCPlan] = useState('Standard 30 Days');
+  const [cAmount, setCAmount] = useState('499');
+  const [cPaid, setCPaid] = useState(true);
+  const [cMaxAnalyses, setCMaxAnalyses] = useState('');
+  const [cMaxChars, setCMaxChars] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  // Grant / Renew Rent modal
+  const [rentTarget, setRentTarget] = useState<AdminUser | null>(null);
+  const [rMode, setRMode] = useState<'set' | 'extend'>('extend');
+  const [rDays, setRDays] = useState('30');
+  const [rPlan, setRPlan] = useState('Standard 30 Days');
+  const [rAmount, setRAmount] = useState('499');
+  const [rPaid, setRPaid] = useState(true);
+  const [rMaxAnalyses, setRMaxAnalyses] = useState('');
+  const [rMaxChars, setRMaxChars] = useState('');
+  const [rResetUsage, setRResetUsage] = useState(false);
+
+  // Edit User modal
+  const [editTarget, setEditTarget] = useState<AdminUser | null>(null);
+  const [eEmail, setEEmail] = useState('');
+  const [eRole, setERole] = useState<'user' | 'admin'>('user');
+  const [eActive, setEActive] = useState(true);
+  const [eNewPassword, setENewPassword] = useState('');
+
+  // Decide Request modal
+  const [decideTarget, setDecideTarget] = useState<RentReq | null>(null);
+  const [dDecision, setDDecision] = useState<'approved' | 'rejected'>('approved');
+  const [dDays, setDDays] = useState('30');
+  const [dAmount, setDAmount] = useState('0');
+  const [dPaid, setDPaid] = useState(true);
+  const [dMaxAnalyses, setDMaxAnalyses] = useState('');
+  const [dMaxChars, setDMaxChars] = useState('');
+  const [dNote, setDNote] = useState('');
+
+  const showToast = (msg: string, type: 'success' | 'error' | 'info' = 'info') => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 3500);
+  };
+
+  const copyCreds = async (text: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        showToast('Credentials copied!', 'success');
+      }
+    } catch { showToast('Copy failed', 'error'); }
+  };
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [ovRes, uRes, rRes, lRes, aRes] = await Promise.all([
+        axios.get(`${BACKEND_URL}/api/admin/overview`, authHeaders()),
+        axios.get(`${BACKEND_URL}/api/admin/users?search=${encodeURIComponent(search)}&filter=${userFilter}`, authHeaders()),
+        axios.get(`${BACKEND_URL}/api/admin/rental-requests?status=${reqFilter}`, authHeaders()),
+        axios.get(`${BACKEND_URL}/api/admin/rental-logs?limit=80`, authHeaders()),
+        axios.get(`${BACKEND_URL}/api/admin/annotations?review_status=${annFilter}&limit=40`, authHeaders()),
+      ]);
+      setOverview(ovRes.data);
+      setUsers(uRes.data.users || []);
+      setRequests(rRes.data.requests || []);
+      setLogs(lRes.data.logs || []);
+      setAnnotations(aRes.data.items || []);
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Failed to load admin data', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [token, search, userFilter, reqFilter, annFilter]);
+
+  useEffect(() => { loadAll(); }, [loadAll]);
+
+  // ── Create User / Generate Rental ID ──────────────────────
+  const handleCreateUser = async () => {
+    if (!cUsername.trim()) { showToast('Username is required', 'error'); return; }
+    setSaving(true);
+    try {
+      const res = await axios.post(
+        `${BACKEND_URL}/api/admin/users`,
+        {
+          username: cUsername.trim(),
+          email: cEmail.trim() || null,
+          password: cPassword.trim() || null,
+          role: cIsRented ? 'user' : cRole,
+          is_rented: cIsRented,
+          duration_days: parseInt(cDays, 10) || 30,
+          plan_name: cPlan.trim() || `${cDays} Days`,
+          rent_amount: parseFloat(cAmount) || 0,
+          rent_paid: cPaid,
+          rent_max_analyses: cMaxAnalyses.trim() ? parseInt(cMaxAnalyses, 10) : null,
+          rent_max_chars: cMaxChars.trim() ? parseInt(cMaxChars, 10) : null,
+        },
+        authHeaders(),
+      );
+      setGeneratedCreds({
+        username: res.data.user.username,
+        password: res.data.generated_password,
+        plan: cIsRented ? `${cDays} Days Rental` : cRole.toUpperCase(),
+      });
+      setShowCreateModal(false);
+      setCUsername(''); setCEmail(''); setCPassword('');
+      showToast(cIsRented ? 'Rental ID generated!' : 'User created!', 'success');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Create failed', 'error');
+    } finally { setSaving(false); }
+  };
+
+  // ── User Account Actions ──────────────────────────────────
+  const handleToggleActive = async (u: AdminUser) => {
+    try {
+      await axios.patch(`${BACKEND_URL}/api/admin/users/${u.id}`, { is_active: !u.is_active }, authHeaders());
+      showToast(u.is_active ? `Disabled @${u.username}` : `Enabled @${u.username}`, 'info');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Update failed', 'error');
+    }
+  };
+
+  const openEditModal = (u: AdminUser) => {
+    setEditTarget(u);
+    setEEmail(u.email);
+    setERole(u.role === 'admin' ? 'admin' : 'user');
+    setEActive(u.is_active);
+    setENewPassword('');
+  };
+
+  const handleSaveEditUser = async () => {
+    if (!editTarget) return;
+    setSaving(true);
+    try {
+      await axios.patch(
+        `${BACKEND_URL}/api/admin/users/${editTarget.id}`,
+        {
+          email: eEmail.trim(),
+          role: eRole,
+          is_active: eActive,
+          new_password: eNewPassword.trim() || null,
+        },
+        authHeaders(),
+      );
+      setEditTarget(null);
+      showToast('User updated', 'success');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Update failed', 'error');
+    } finally { setSaving(false); }
+  };
+
+  const handleDeleteUser = (u: AdminUser) => {
+    const msg = `Delete user "@${u.username}" and all their annotations? This cannot be undone.`;
+    const run = async () => {
+      try {
+        await axios.delete(`${BACKEND_URL}/api/admin/users/${u.id}`, authHeaders());
+        showToast(`Deleted @${u.username}`, 'info');
+        await loadAll();
+      } catch (err: any) {
+        showToast(err?.response?.data?.detail || 'Delete failed', 'error');
+      }
+    };
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm(msg)) run();
+      return;
+    }
+    Alert.alert('Delete User', msg, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: run }]);
+  };
+
+  // ── Rental Actions ────────────────────────────────────────
+  const openRentModal = (u: AdminUser) => {
+    setRentTarget(u);
+    setRMode(u.is_rented && u.rent_status === 'active' ? 'extend' : 'set');
+    setRDays('30');
+    setRPlan(u.rent_plan_name || 'Standard 30 Days');
+    setRAmount(String(u.rent_amount ?? 499));
+    setRPaid(u.is_rented ? u.rent_paid : true);
+    setRMaxAnalyses(u.rent_max_analyses ? String(u.rent_max_analyses) : '');
+    setRMaxChars(u.rent_max_chars ? String(u.rent_max_chars) : '');
+    setRResetUsage(false);
+  };
+
+  const handleSaveRent = async () => {
+    if (!rentTarget) return;
+    setSaving(true);
+    try {
+      await axios.post(
+        `${BACKEND_URL}/api/admin/users/${rentTarget.id}/rent`,
+        {
+          duration_days: parseInt(rDays, 10) || 30,
+          mode: rMode,
+          plan_name: rPlan.trim() || `${rDays} Days`,
+          rent_amount: parseFloat(rAmount) || 0,
+          rent_paid: rPaid,
+          rent_max_analyses: rMaxAnalyses.trim() ? parseInt(rMaxAnalyses, 10) : 0,
+          rent_max_chars: rMaxChars.trim() ? parseInt(rMaxChars, 10) : 0,
+          reset_usage: rResetUsage,
+        },
+        authHeaders(),
+      );
+      setRentTarget(null);
+      showToast(`Rental updated for @${rentTarget.username}`, 'success');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Rental update failed', 'error');
+    } finally { setSaving(false); }
+  };
+
+  const handleTogglePaid = async (u: AdminUser) => {
+    try {
+      await axios.patch(`${BACKEND_URL}/api/admin/users/${u.id}/rent`, { rent_paid: !u.rent_paid }, authHeaders());
+      showToast(u.rent_paid ? 'Marked Unpaid' : 'Marked Paid', 'success');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Failed to update payment', 'error');
+    }
+  };
+
+  const handleRevokeRent = async (u: AdminUser) => {
+    try {
+      await axios.patch(`${BACKEND_URL}/api/admin/users/${u.id}/rent`, { action: 'revoke' }, authHeaders());
+      showToast(`Revoked rental on @${u.username}`, 'info');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Revoke failed', 'error');
+    }
+  };
+
+  // ── Rent Requests Decision ────────────────────────────────
+  const openDecideModal = (r: RentReq, decision: 'approved' | 'rejected') => {
+    setDecideTarget(r);
+    setDDecision(decision);
+    setDDays(String(r.requested_days));
+    setDAmount(String(r.offered_amount));
+    setDPaid(true);
+    setDMaxAnalyses(r.requested_max_analyses ? String(r.requested_max_analyses) : '');
+    setDMaxChars(r.requested_max_chars ? String(r.requested_max_chars) : '');
+    setDNote('');
+  };
+
+  const handleDecideSubmit = async () => {
+    if (!decideTarget) return;
+    setSaving(true);
+    try {
+      await axios.post(
+        `${BACKEND_URL}/api/admin/rental-requests/${decideTarget.id}/decide`,
+        {
+          decision: dDecision,
+          duration_days: parseInt(dDays, 10) || decideTarget.requested_days,
+          rent_amount: parseFloat(dAmount) || 0,
+          rent_paid: dPaid,
+          rent_max_analyses: dMaxAnalyses.trim() ? parseInt(dMaxAnalyses, 10) : 0,
+          rent_max_chars: dMaxChars.trim() ? parseInt(dMaxChars, 10) : 0,
+          admin_note: dNote.trim() || null,
+        },
+        authHeaders(),
+      );
+      setDecideTarget(null);
+      showToast(`Request ${dDecision}`, dDecision === 'approved' ? 'success' : 'info');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Decision failed', 'error');
+    } finally { setSaving(false); }
+  };
+
+  return (
+    <View style={styles.root}>
+      <ScrollView contentContainerStyle={styles.container}>
+        {toast ? (
+          <View style={[styles.toast, { backgroundColor: toast.type === 'success' ? '#16a34a' : toast.type === 'error' ? '#dc2626' : '#7c3aed' }]}>
+            <Text style={styles.toastText}>{toast.msg}</Text>
+          </View>
+        ) : null}
+
+        {generatedCreds ? (
+          <View style={styles.credsBanner}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.credsTitle}>New Account / Rental ID Ready ({generatedCreds.plan})</Text>
+              <Text style={styles.credsText}>Username: {generatedCreds.username}   |   Password: {generatedCreds.password}</Text>
+            </View>
+            <TouchableOpacity style={styles.credsCopyBtn} onPress={() => copyCreds(`Username: ${generatedCreds.username}\nPassword: ${generatedCreds.password}`)}>
+              <Text style={styles.credsCopyText}>Copy</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => setGeneratedCreds(null)} style={{ marginLeft: 8 }}>
+              <Text style={{ color: '#6d28d9', fontWeight: '800' }}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        {/* KPI Overview Strip */}
+        {overview ? (
+          <View style={styles.kpiGrid}>
+            <View style={styles.kpiCard}>
+              <Text style={styles.kpiLabel}>Users</Text>
+              <Text style={styles.kpiValue}>{overview.total_users}</Text>
+              <Text style={styles.kpiSub}>{overview.active_users} active · {overview.disabled_users} disabled</Text>
+            </View>
+            <View style={styles.kpiCard}>
+              <Text style={styles.kpiLabel}>Rented IDs</Text>
+              <Text style={[styles.kpiValue, { color: '#7c3aed' }]}>{overview.rented_active}</Text>
+              <Text style={styles.kpiSub}>
+                {overview.rented_expiring_soon} expiring ≤3d · {overview.rented_expired} expired
+              </Text>
+            </View>
+            <View style={styles.kpiCard}>
+              <Text style={styles.kpiLabel}>Rent Requests</Text>
+              <Text style={[styles.kpiValue, { color: overview.pending_rent_requests > 0 ? '#ec4899' : '#1e1b4b' }]}>
+                {overview.pending_rent_requests}
+              </Text>
+              <Text style={styles.kpiSub}>Pending approval</Text>
+            </View>
+            <View style={styles.kpiCard}>
+              <Text style={styles.kpiLabel}>Rent Revenue</Text>
+              <Text style={[styles.kpiValue, { color: '#16a34a' }]}>₹{overview.revenue_paid}</Text>
+              <Text style={styles.kpiSub}>₹{overview.revenue_unpaid} unpaid due</Text>
+            </View>
+            <View style={styles.kpiCard}>
+              <Text style={styles.kpiLabel}>Annotations</Text>
+              <Text style={styles.kpiValue}>{overview.total_annotations}</Text>
+              <Text style={styles.kpiSub}>
+                {overview.annotations_approved} ✓ · {overview.annotations_pending_review} pending · {overview.annotations_rejected} ✕
+              </Text>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Admin Sub-tabs */}
+        <View style={styles.tabRow}>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'users' && styles.tabBtnActive]} onPress={() => setTab('users')}>
+            <Text style={[styles.tabBtnText, tab === 'users' && styles.tabBtnTextActive]}>Users & IDs ({users.length})</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'requests' && styles.tabBtnActive]} onPress={() => setTab('requests')}>
+            <Text style={[styles.tabBtnText, tab === 'requests' && styles.tabBtnTextActive]}>
+              Rent Requests {overview?.pending_rent_requests ? `(${overview.pending_rent_requests})` : ''}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'logs' && styles.tabBtnActive]} onPress={() => setTab('logs')}>
+            <Text style={[styles.tabBtnText, tab === 'logs' && styles.tabBtnTextActive]}>Rental Logs</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'annotations' && styles.tabBtnActive]} onPress={() => setTab('annotations')}>
+            <Text style={[styles.tabBtnText, tab === 'annotations' && styles.tabBtnTextActive]}>All Outputs</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.refreshBtn} onPress={loadAll}>
+            <Text style={styles.refreshBtnText}>{loading ? '…' : '↺ Refresh'}</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* TAB 1: USERS & IDs */}
+        {tab === 'users' ? (
+          <View>
+            <View style={styles.toolbar}>
+              <TextInput
+                style={styles.searchInput}
+                placeholder="Search username or email…"
+                placeholderTextColor="#a78bfa"
+                value={search}
+                onChangeText={setSearch}
+              />
+              <TouchableOpacity
+                style={styles.generateBtn}
+                onPress={() => { setCIsRented(true); setShowCreateModal(true); }}
+              >
+                <Text style={styles.generateBtnText}>+ Generate Rental ID / User</Text>
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12, flexGrow: 0 }}>
+              <View style={styles.filterRow}>
+                {USER_FILTERS.map((f) => (
+                  <TouchableOpacity
+                    key={f.key}
+                    style={[styles.filterPill, userFilter === f.key && styles.filterPillActive]}
+                    onPress={() => setUserFilter(f.key)}
+                  >
+                    <Text style={[styles.filterPillText, userFilter === f.key && styles.filterPillTextActive]}>{f.label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </ScrollView>
+
+            {loading && users.length === 0 ? (
+              <ActivityIndicator color="#7c3aed" style={{ marginTop: 30 }} />
+            ) : users.length === 0 ? (
+              <View style={styles.emptyBox}><Text style={styles.emptyText}>No matching users found.</Text></View>
+            ) : (
+              users.map((u) => {
+                const isSelf = u.id === currentAdmin?.id;
+                const expiringSoon = u.is_rented && u.rent_status === 'active' && u.rent_days_left !== null && u.rent_days_left <= 3;
+                return (
+                  <View key={u.id} style={styles.card}>
+                    <View style={styles.cardTop}>
+                      <View style={styles.userTitleRow}>
+                        <View style={styles.avatar}>
+                          <Text style={styles.avatarText}>{u.username.slice(0, 2).toUpperCase()}</Text>
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <View style={styles.badgeRow}>
+                            <Text style={styles.username}>@{u.username}</Text>
+                            <View style={[styles.badge, u.role === 'admin' ? styles.badgeAdmin : styles.badgeUser]}>
+                              <Text style={[styles.badgeText, u.role === 'admin' ? styles.textAdmin : styles.textUser]}>
+                                {u.role.toUpperCase()}
+                              </Text>
+                            </View>
+                            <View style={[styles.badge, u.is_active ? styles.badgeGreen : styles.badgePink]}>
+                              <Text style={[styles.badgeText, u.is_active ? styles.textGreen : styles.textPink]}>
+                                {u.is_active ? 'ACTIVE' : 'DISABLED'}
+                              </Text>
+                            </View>
+                            {u.is_rented ? (
+                              <View style={[styles.badge, u.rent_status === 'active' ? (expiringSoon ? styles.badgeAmber : styles.badgeViolet) : styles.badgePink]}>
+                                <Text style={[styles.badgeText, u.rent_status === 'active' ? (expiringSoon ? styles.textAmber : styles.textViolet) : styles.textPink]}>
+                                  RENTED · {u.rent_status.toUpperCase()}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text style={styles.email}>{u.email} · {u.annotation_count} annotations</Text>
+                        </View>
+                      </View>
+                    </View>
+
+                    {u.is_rented ? (
+                      <View style={styles.rentInfoBar}>
+                        <Text style={styles.rentInfoText}>
+                          Plan: <Text style={styles.bold}>{u.rent_plan_name || 'Custom'}</Text> ·{' '}
+                          {u.rent_days_left !== null ? `${u.rent_days_left}d left` : '—'}
+                          {u.rent_expires_at ? ` (until ${new Date(u.rent_expires_at).toLocaleDateString()})` : ''}
+                        </Text>
+                        <Text style={styles.rentInfoText}>
+                          Amount: <Text style={styles.bold}>₹{u.rent_amount}</Text> ({u.rent_paid ? 'Paid ✓' : 'Unpaid'}) ·{' '}
+                          Usage: {u.rent_used_analyses}{u.rent_max_analyses ? `/${u.rent_max_analyses}` : ''} analyses ·{' '}
+                          {u.rent_used_chars.toLocaleString()}{u.rent_max_chars ? `/${u.rent_max_chars.toLocaleString()}` : ''} chars
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    <View style={styles.actionRow}>
+                      {u.role !== 'admin' ? (
+                        <TouchableOpacity style={styles.actViolet} onPress={() => openRentModal(u)}>
+                          <Text style={styles.actVioletText}>{u.is_rented ? 'Rent / Renew' : 'Rent ID'}</Text>
+                        </TouchableOpacity>
+                      ) : null}
+                      {u.is_rented ? (
+                        <>
+                          <TouchableOpacity style={u.rent_paid ? styles.actGreen : styles.actAmber} onPress={() => handleTogglePaid(u)}>
+                            <Text style={u.rent_paid ? styles.actGreenText : styles.actAmberText}>
+                              {u.rent_paid ? '✓ Paid' : 'Mark Paid'}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity style={styles.actGhost} onPress={() => handleRevokeRent(u)}>
+                            <Text style={styles.actGhostText}>Revoke Rent</Text>
+                          </TouchableOpacity>
+                        </>
+                      ) : null}
+                      <TouchableOpacity style={styles.actGhost} onPress={() => openEditModal(u)}>
+                        <Text style={styles.actGhostText}>Edit Account</Text>
+                      </TouchableOpacity>
+                      {!isSelf ? (
+                        <>
+                          <TouchableOpacity style={u.is_active ? styles.actAmber : styles.actGreen} onPress={() => handleToggleActive(u)}>
+                            <Text style={u.is_active ? styles.actAmberText : styles.actGreenText}>
+                              {u.is_active ? 'Disable' : 'Enable'}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity style={styles.actPink} onPress={() => handleDeleteUser(u)}>
+                            <Text style={styles.actPinkText}>Delete</Text>
+                          </TouchableOpacity>
+                        </>
+                      ) : null}
+                    </View>
+                  </View>
+                );
+              })
+            )}
+          </View>
+        ) : null}
+
+        {/* TAB 2: RENT REQUESTS */}
+        {tab === 'requests' ? (
+          <View>
+            <View style={styles.filterRow}>
+              {(['pending', 'approved', 'rejected', 'all'] as const).map((st) => (
+                <TouchableOpacity
+                  key={st}
+                  style={[styles.filterPill, reqFilter === st && styles.filterPillActive]}
+                  onPress={() => setReqFilter(st)}
+                >
+                  <Text style={[styles.filterPillText, reqFilter === st && styles.filterPillTextActive]}>
+                    {st.toUpperCase()}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <View style={{ height: 10 }} />
+            {requests.length === 0 ? (
+              <View style={styles.emptyBox}><Text style={styles.emptyText}>No {reqFilter} rent requests.</Text></View>
+            ) : (
+              requests.map((r) => (
+                <View key={r.id} style={styles.card}>
+                  <View style={styles.badgeRow}>
+                    <Text style={styles.username}>#{r.id} · @{r.username || `user_${r.user_id}`}</Text>
+                    <View style={[styles.badge, r.status === 'approved' ? styles.badgeGreen : r.status === 'rejected' ? styles.badgePink : styles.badgeAmber]}>
+                      <Text style={[styles.badgeText, r.status === 'approved' ? styles.textGreen : r.status === 'rejected' ? styles.textPink : styles.textAmber]}>
+                        {r.status.toUpperCase()}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.email}>
+                    Plan: {r.plan_name} · {r.requested_days} days · Offered ₹{r.offered_amount}
+                    {r.requested_max_analyses ? ` · ${r.requested_max_analyses} analyses` : ''}
+                    {r.requested_max_chars ? ` · ${r.requested_max_chars.toLocaleString()} chars` : ''}
+                  </Text>
+                  {r.note ? <Text style={styles.noteLine}>User note: {r.note}</Text> : null}
+                  {r.admin_note ? <Text style={styles.noteLine}>Admin note: {r.admin_note}</Text> : null}
+                  {r.status === 'pending' ? (
+                    <View style={styles.actionRow}>
+                      <TouchableOpacity style={styles.actGreen} onPress={() => openDecideModal(r, 'approved')}>
+                        <Text style={styles.actGreenText}>✓ Approve & Activate</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity style={styles.actPink} onPress={() => openDecideModal(r, 'rejected')}>
+                        <Text style={styles.actPinkText}>✕ Reject</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : null}
+                </View>
+              ))
+            )}
+          </View>
+        ) : null}
+
+        {/* TAB 3: RENTAL LOGS */}
+        {tab === 'logs' ? (
+          <View>
+            {logs.length === 0 ? (
+              <View style={styles.emptyBox}><Text style={styles.emptyText}>No rental activity logged yet.</Text></View>
+            ) : (
+              logs.map((l) => (
+                <View key={l.id} style={styles.logCard}>
+                  <View style={styles.badgeRow}>
+                    <View style={[styles.badge, styles.badgeViolet]}>
+                      <Text style={[styles.badgeText, styles.textViolet]}>{l.action.replace('_', ' ').toUpperCase()}</Text>
+                    </View>
+                    <Text style={styles.username}>@{l.username}</Text>
+                    <Text style={styles.logDate}>{new Date(l.created_at).toLocaleString()}</Text>
+                  </View>
+                  <Text style={styles.email}>
+                    By @{l.actor}
+                    {l.duration_days ? ` · ${l.duration_days}d` : ''}
+                    {l.amount !== null && l.amount !== undefined ? ` · ₹${l.amount}` : ''}
+                    {l.paid !== null && l.paid !== undefined ? ` (${l.paid ? 'Paid' : 'Unpaid'})` : ''}
+                  </Text>
+                  {l.details ? <Text style={styles.noteLine}>{l.details}</Text> : null}
+                </View>
+              ))
+            )}
+          </View>
+        ) : null}
+
+        {/* TAB 4: ALL ANNOTATIONS */}
+        {tab === 'annotations' ? (
+          <View>
+            <View style={styles.filterRow}>
+              {(['all', 'pending', 'approved', 'rejected'] as const).map((st) => (
+                <TouchableOpacity
+                  key={st}
+                  style={[styles.filterPill, annFilter === st && styles.filterPillActive]}
+                  onPress={() => setAnnFilter(st)}
+                >
+                  <Text style={[styles.filterPillText, annFilter === st && styles.filterPillTextActive]}>
+                    {st.toUpperCase()}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <View style={{ height: 10 }} />
+            {annotations.length === 0 ? (
+              <View style={styles.emptyBox}><Text style={styles.emptyText}>No outputs found.</Text></View>
+            ) : (
+              annotations.map((a) => (
+                <View key={a.id} style={styles.card}>
+                  <View style={styles.badgeRow}>
+                    <Text style={styles.username}>#{a.id} · @{a.username}</Text>
+                    <View style={[styles.badge, a.review_status === 'approved' ? styles.badgeGreen : a.review_status === 'rejected' ? styles.badgePink : styles.badgeAmber]}>
+                      <Text style={[styles.badgeText, a.review_status === 'approved' ? styles.textGreen : a.review_status === 'rejected' ? styles.textPink : styles.textAmber]}>
+                        {(a.review_status || 'pending').toUpperCase()}
+                      </Text>
+                    </View>
+                    <Text style={styles.email}>{a.source_lang} → {a.target_lang}</Text>
+                  </View>
+                  <Text style={styles.noteLine} numberOfLines={2}>{a.original_text}</Text>
+                  {a.translated_text ? <Text style={[styles.email, { marginTop: 4 }]} numberOfLines={2}>→ {a.translated_text}</Text> : null}
+                </View>
+              ))
+            )}
+          </View>
+        ) : null}
+      </ScrollView>
+
+      {/* MODAL: CREATE USER / GENERATE RENTAL ID */}
+      {showCreateModal ? (
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={styles.modalScroll} style={{ width: '100%' }}>
+            <View style={styles.modal}>
+              <Text style={styles.modalTitle}>Create Account / Generate Rental ID</Text>
+              <View style={styles.switchRow}>
+                <TouchableOpacity style={[styles.switchPill, cIsRented && styles.switchPillActive]} onPress={() => setCIsRented(true)}>
+                  <Text style={[styles.switchPillText, cIsRented && styles.switchPillTextActive]}>Generate Rental ID</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.switchPill, !cIsRented && styles.switchPillActive]} onPress={() => setCIsRented(false)}>
+                  <Text style={[styles.switchPillText, !cIsRented && styles.switchPillTextActive]}>Standard / Admin User</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text style={styles.mLabel}>Username *</Text>
+              <TextInput style={styles.mInput} value={cUsername} onChangeText={setCUsername} placeholder="e.g. client_rahul" autoCapitalize="none" />
+
+              <Text style={styles.mLabel}>Email (optional for Rental ID)</Text>
+              <TextInput style={styles.mInput} value={cEmail} onChangeText={setCEmail} placeholder="auto@rented.local if blank" autoCapitalize="none" />
+
+              <Text style={styles.mLabel}>Password (leave blank to auto-generate)</Text>
+              <TextInput style={styles.mInput} value={cPassword} onChangeText={setCPassword} placeholder="Min 8 chars or leave empty" />
+
+              {!cIsRented ? (
+                <View style={styles.switchRow}>
+                  <TouchableOpacity style={[styles.switchPill, cRole === 'user' && styles.switchPillActive]} onPress={() => setCRole('user')}>
+                    <Text style={[styles.switchPillText, cRole === 'user' && styles.switchPillTextActive]}>Role: User</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={[styles.switchPill, cRole === 'admin' && styles.switchPillActive]} onPress={() => setCRole('admin')}>
+                    <Text style={[styles.switchPillText, cRole === 'admin' && styles.switchPillTextActive]}>Role: Admin</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <>
+                  <Text style={styles.mLabel}>Duration Presets</Text>
+                  <View style={styles.presetRow}>
+                    {DURATION_PRESETS.map((d) => (
+                      <TouchableOpacity key={d} style={[styles.presetChip, cDays === String(d) && styles.presetChipActive]} onPress={() => { setCDays(String(d)); setCPlan(`Rental ${d} Days`); }}>
+                        <Text style={[styles.presetChipText, cDays === String(d) && styles.presetChipTextActive]}>{d}d</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <View style={styles.twoInputRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.mLabel}>Days</Text>
+                      <TextInput style={styles.mInput} value={cDays} onChangeText={setCDays} keyboardType="numeric" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.mLabel}>Rent Amount (₹)</Text>
+                      <TextInput style={styles.mInput} value={cAmount} onChangeText={setCAmount} keyboardType="numeric" />
+                    </View>
+                  </View>
+                  <View style={styles.twoInputRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.mLabel}>Max Analyses</Text>
+                      <TextInput style={styles.mInput} value={cMaxAnalyses} onChangeText={setCMaxAnalyses} placeholder="Unlimited" keyboardType="numeric" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.mLabel}>Max Chars</Text>
+                      <TextInput style={styles.mInput} value={cMaxChars} onChangeText={setCMaxChars} placeholder="Unlimited" keyboardType="numeric" />
+                    </View>
+                  </View>
+                  <TouchableOpacity style={[styles.paidToggle, cPaid ? styles.actGreen : styles.actAmber]} onPress={() => setCPaid(!cPaid)}>
+                    <Text style={cPaid ? styles.actGreenText : styles.actAmberText}>Payment Status: {cPaid ? 'PAID ✓' : 'UNPAID'}</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+
+              <View style={styles.modalBtns}>
+                <TouchableOpacity style={styles.mCancel} onPress={() => setShowCreateModal(false)}>
+                  <Text style={styles.mCancelText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.mConfirm} onPress={handleCreateUser} disabled={saving}>
+                  <Text style={styles.mConfirmText}>{saving ? 'Creating…' : 'Create'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {/* MODAL: RENT / RENEW EXISTING USER */}
+      {rentTarget ? (
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={styles.modalScroll} style={{ width: '100%' }}>
+            <View style={styles.modal}>
+              <Text style={styles.modalTitle}>Rent / Renew ID: @{rentTarget.username}</Text>
+              <View style={styles.switchRow}>
+                <TouchableOpacity style={[styles.switchPill, rMode === 'extend' && styles.switchPillActive]} onPress={() => setRMode('extend')}>
+                  <Text style={[styles.switchPillText, rMode === 'extend' && styles.switchPillTextActive]}>Extend Expiry</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.switchPill, rMode === 'set' && styles.switchPillActive]} onPress={() => setRMode('set')}>
+                  <Text style={[styles.switchPillText, rMode === 'set' && styles.switchPillTextActive]}>Start Fresh From Today</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.presetRow}>
+                {DURATION_PRESETS.map((d) => (
+                  <TouchableOpacity key={d} style={[styles.presetChip, rDays === String(d) && styles.presetChipActive]} onPress={() => { setRDays(String(d)); setRPlan(`Standard ${d} Days`); }}>
+                    <Text style={[styles.presetChipText, rDays === String(d) && styles.presetChipTextActive]}>{d}d</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <View style={styles.twoInputRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.mLabel}>Duration (Days)</Text>
+                  <TextInput style={styles.mInput} value={rDays} onChangeText={setRDays} keyboardType="numeric" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.mLabel}>Rent Amount (₹)</Text>
+                  <TextInput style={styles.mInput} value={rAmount} onChangeText={setRAmount} keyboardType="numeric" />
+                </View>
+              </View>
+              <Text style={styles.mLabel}>Plan Name</Text>
+              <TextInput style={styles.mInput} value={rPlan} onChangeText={setRPlan} />
+              <View style={styles.twoInputRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.mLabel}>Max Analyses</Text>
+                  <TextInput style={styles.mInput} value={rMaxAnalyses} onChangeText={setRMaxAnalyses} placeholder="Unlimited" keyboardType="numeric" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.mLabel}>Max Chars</Text>
+                  <TextInput style={styles.mInput} value={rMaxChars} onChangeText={setRMaxChars} placeholder="Unlimited" keyboardType="numeric" />
+                </View>
+              </View>
+
+              <View style={styles.twoInputRow}>
+                <TouchableOpacity style={[styles.paidToggle, { flex: 1 }, rPaid ? styles.actGreen : styles.actAmber]} onPress={() => setRPaid(!rPaid)}>
+                  <Text style={rPaid ? styles.actGreenText : styles.actAmberText}>{rPaid ? 'Paid ✓' : 'Unpaid'}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[styles.paidToggle, { flex: 1 }, rResetUsage ? styles.actViolet : styles.actGhost]} onPress={() => setRResetUsage(!rResetUsage)}>
+                  <Text style={rResetUsage ? styles.actVioletText : styles.actGhostText}>{rResetUsage ? 'Reset Usage ✓' : 'Keep Usage'}</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.modalBtns}>
+                <TouchableOpacity style={styles.mCancel} onPress={() => setRentTarget(null)}>
+                  <Text style={styles.mCancelText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.mConfirm} onPress={handleSaveRent} disabled={saving}>
+                  <Text style={styles.mConfirmText}>{saving ? 'Saving…' : 'Activate Rent'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {/* MODAL: EDIT USER */}
+      {editTarget ? (
+        <View style={styles.modalOverlay}>
+          <View style={styles.modal}>
+            <Text style={styles.modalTitle}>Edit Account: @{editTarget.username}</Text>
+            <Text style={styles.mLabel}>Email</Text>
+            <TextInput style={styles.mInput} value={eEmail} onChangeText={setEEmail} autoCapitalize="none" />
+            <Text style={styles.mLabel}>Reset Password (optional)</Text>
+            <TextInput style={styles.mInput} value={eNewPassword} onChangeText={setENewPassword} placeholder="Leave blank to keep existing" />
+            <View style={styles.switchRow}>
+              <TouchableOpacity style={[styles.switchPill, eRole === 'user' && styles.switchPillActive]} onPress={() => setERole('user')}>
+                <Text style={[styles.switchPillText, eRole === 'user' && styles.switchPillTextActive]}>User</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.switchPill, eRole === 'admin' && styles.switchPillActive]} onPress={() => setERole('admin')}>
+                <Text style={[styles.switchPillText, eRole === 'admin' && styles.switchPillTextActive]}>Admin</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={[styles.switchPill, eActive && styles.actGreen]} onPress={() => setEActive(!eActive)}>
+                <Text style={eActive ? styles.actGreenText : styles.actPinkText}>{eActive ? 'Active' : 'Disabled'}</Text>
+              </TouchableOpacity>
+            </View>
+            <View style={styles.modalBtns}>
+              <TouchableOpacity style={styles.mCancel} onPress={() => setEditTarget(null)}>
+                <Text style={styles.mCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.mConfirm} onPress={handleSaveEditUser} disabled={saving}>
+                <Text style={styles.mConfirmText}>{saving ? 'Saving…' : 'Save'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {/* MODAL: DECIDE RENT REQUEST */}
+      {decideTarget ? (
+        <View style={styles.modalOverlay}>
+          <View style={styles.modal}>
+            <Text style={styles.modalTitle}>
+              {dDecision === 'approved' ? 'Approve' : 'Reject'} Request #{decideTarget.id} (@{decideTarget.username})
+            </Text>
+            {dDecision === 'approved' ? (
+              <>
+                <View style={styles.twoInputRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.mLabel}>Days</Text>
+                    <TextInput style={styles.mInput} value={dDays} onChangeText={setDDays} keyboardType="numeric" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.mLabel}>Amount (₹)</Text>
+                    <TextInput style={styles.mInput} value={dAmount} onChangeText={setDAmount} keyboardType="numeric" />
+                  </View>
+                </View>
+                <View style={styles.twoInputRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.mLabel}>Max Analyses</Text>
+                    <TextInput style={styles.mInput} value={dMaxAnalyses} onChangeText={setDMaxAnalyses} placeholder="Unlimited" keyboardType="numeric" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.mLabel}>Max Chars</Text>
+                    <TextInput style={styles.mInput} value={dMaxChars} onChangeText={setDMaxChars} placeholder="Unlimited" keyboardType="numeric" />
+                  </View>
+                </View>
+                <TouchableOpacity style={[styles.paidToggle, dPaid ? styles.actGreen : styles.actAmber]} onPress={() => setDPaid(!dPaid)}>
+                  <Text style={dPaid ? styles.actGreenText : styles.actAmberText}>Payment: {dPaid ? 'PAID ✓' : 'UNPAID'}</Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
+            <Text style={styles.mLabel}>Admin Note (optional)</Text>
+            <TextInput style={styles.mInput} value={dNote} onChangeText={setDNote} placeholder="Reply visible to user…" />
+            <View style={styles.modalBtns}>
+              <TouchableOpacity style={styles.mCancel} onPress={() => setDecideTarget(null)}>
+                <Text style={styles.mCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.mConfirm, dDecision === 'rejected' && { backgroundColor: '#ec4899' }]}
+                onPress={handleDecideSubmit}
+                disabled={saving}
+              >
+                <Text style={styles.mConfirmText}>{saving ? 'Saving…' : dDecision === 'approved' ? 'Approve & Activate' : 'Confirm Reject'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#F3F2FF' },
+  container: { padding: 18, paddingBottom: 50 },
+  toast: { padding: 12, borderRadius: 12, marginBottom: 12, alignItems: 'center' },
+  toastText: { color: '#fff', fontWeight: '700', fontSize: 13 },
+
+  credsBanner: {
+    flexDirection: 'row', alignItems: 'center', backgroundColor: '#EDE9FE',
+    borderWidth: 1.5, borderColor: '#7c3aed', borderRadius: 14, padding: 14, marginBottom: 14,
+  },
+  credsTitle: { fontSize: 13, fontWeight: '800', color: '#4c1d95' },
+  credsText: { fontSize: 13, color: '#1e1b4b', marginTop: 4, fontWeight: '600' },
+  credsCopyBtn: { backgroundColor: '#7c3aed', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8 },
+  credsCopyText: { color: '#fff', fontWeight: '700', fontSize: 12 },
+
+  kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginBottom: 16 },
+  kpiCard: {
+    flex: 1, minWidth: 160, backgroundColor: '#fff', borderRadius: 16, padding: 14,
+    borderWidth: 1, borderColor: '#EDE9FE',
+    shadowColor: '#7c3aed', shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.06, shadowRadius: 10,
+  },
+  kpiLabel: { fontSize: 10, fontWeight: '800', color: '#8b7bb8', textTransform: 'uppercase', letterSpacing: 0.8 },
+  kpiValue: { fontSize: 22, fontWeight: '900', color: '#1e1b4b', marginTop: 4 },
+  kpiSub: { fontSize: 11, color: '#6b5f8d', marginTop: 3 },
+
+  tabRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 14, alignItems: 'center' },
+  tabBtn: {
+    paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20,
+    backgroundColor: '#fff', borderWidth: 1.5, borderColor: '#EDE9FE',
+  },
+  tabBtnActive: { backgroundColor: '#7c3aed', borderColor: '#7c3aed' },
+  tabBtnText: { fontSize: 13, fontWeight: '700', color: '#6b5f8d' },
+  tabBtnTextActive: { color: '#fff' },
+  refreshBtn: {
+    marginLeft: 'auto' as any, paddingHorizontal: 14, paddingVertical: 8,
+    borderRadius: 20, backgroundColor: '#fff', borderWidth: 1.5, borderColor: '#EDE9FE',
+  },
+  refreshBtnText: { fontSize: 12, fontWeight: '700', color: '#7c3aed' },
+
+  toolbar: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 10 },
+  searchInput: {
+    flex: 1, minWidth: 200, backgroundColor: '#fff', borderRadius: 12, paddingHorizontal: 14,
+    paddingVertical: 10, borderWidth: 1.5, borderColor: '#EDE9FE', fontSize: 14, color: '#1e1b4b',
+  },
+  generateBtn: {
+    backgroundColor: '#7c3aed', borderRadius: 12, paddingHorizontal: 16, paddingVertical: 11,
+    justifyContent: 'center', shadowColor: '#7c3aed', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.25, shadowRadius: 8,
+  },
+  generateBtnText: { color: '#fff', fontWeight: '800', fontSize: 13 },
+
+  filterRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap' },
+  filterPill: {
+    paddingHorizontal: 12, paddingVertical: 6, borderRadius: 18,
+    backgroundColor: '#fff', borderWidth: 1, borderColor: '#EDE9FE',
+  },
+  filterPillActive: { backgroundColor: '#EDE9FE', borderColor: '#7c3aed' },
+  filterPillText: { fontSize: 12, fontWeight: '600', color: '#6b5f8d' },
+  filterPillTextActive: { color: '#6d28d9', fontWeight: '800' },
+
+  card: {
+    backgroundColor: '#fff', borderRadius: 16, padding: 15, marginBottom: 12,
+    borderWidth: 1, borderColor: '#EDE9FE',
+    shadowColor: '#7c3aed', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.05, shadowRadius: 10,
+  },
+  logCard: {
+    backgroundColor: '#fff', borderRadius: 14, padding: 12, marginBottom: 8,
+    borderWidth: 1, borderColor: '#EDE9FE',
+  },
+  cardTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  userTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 },
+  avatar: {
+    width: 40, height: 40, borderRadius: 12, backgroundColor: '#EDE9FE',
+    justifyContent: 'center', alignItems: 'center',
+  },
+  avatarText: { color: '#6d28d9', fontWeight: '900', fontSize: 13 },
+  badgeRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 },
+  username: { fontSize: 15, fontWeight: '800', color: '#1e1b4b' },
+  email: { fontSize: 12, color: '#6b5f8d', marginTop: 3 },
+  logDate: { fontSize: 11, color: '#a78bfa', marginLeft: 'auto' as any },
+  noteLine: { fontSize: 13, color: '#1e1b4b', marginTop: 6 },
+
+  badge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12, borderWidth: 1 },
+  badgeAdmin: { backgroundColor: '#EDE9FE', borderColor: '#7c3aed' },
+  badgeUser: { backgroundColor: '#F8F7FF', borderColor: '#EDE9FE' },
+  badgeGreen: { backgroundColor: '#f0fdf4', borderColor: '#86efac' },
+  badgePink: { backgroundColor: '#fdf2f8', borderColor: '#fbcfe8' },
+  badgeAmber: { backgroundColor: '#fffbeb', borderColor: '#fde68a' },
+  badgeViolet: { backgroundColor: '#EDE9FE', borderColor: '#c4b5fd' },
+  badgeText: { fontSize: 10, fontWeight: '800' },
+  textAdmin: { color: '#6d28d9' },
+  textUser: { color: '#6b5f8d' },
+  textGreen: { color: '#16a34a' },
+  textPink: { color: '#ec4899' },
+  textAmber: { color: '#b45309' },
+  textViolet: { color: '#7c3aed' },
+
+  rentInfoBar: {
+    marginTop: 10, backgroundColor: '#F8F7FF', borderRadius: 10, padding: 10,
+    borderWidth: 1, borderColor: '#EDE9FE', gap: 3,
+  },
+  rentInfoText: { fontSize: 12, color: '#4c1d95' },
+  bold: { fontWeight: '800' },
+
+  actionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
+  actViolet: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 9, backgroundColor: '#7c3aed' },
+  actVioletText: { color: '#fff', fontWeight: '700', fontSize: 12 },
+  actGreen: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 9, backgroundColor: '#f0fdf4', borderWidth: 1, borderColor: '#86efac' },
+  actGreenText: { color: '#16a34a', fontWeight: '700', fontSize: 12 },
+  actAmber: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 9, backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fde68a' },
+  actAmberText: { color: '#b45309', fontWeight: '700', fontSize: 12 },
+  actPink: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 9, backgroundColor: '#fdf2f8', borderWidth: 1, borderColor: '#fbcfe8' },
+  actPinkText: { color: '#ec4899', fontWeight: '700', fontSize: 12 },
+  actGhost: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 9, backgroundColor: '#F8F7FF', borderWidth: 1, borderColor: '#EDE9FE' },
+  actGhostText: { color: '#6d28d9', fontWeight: '700', fontSize: 12 },
+
+  emptyBox: { padding: 40, alignItems: 'center' },
+  emptyText: { color: '#a78bfa', fontSize: 14, fontWeight: '600' },
+
+  modalOverlay: {
+    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+    backgroundColor: 'rgba(30,27,75,0.55)', justifyContent: 'center', alignItems: 'center', zIndex: 9999, padding: 16,
+  },
+  modalScroll: { maxHeight: '92%' as any },
+  modal: {
+    backgroundColor: '#fff', borderRadius: 20, padding: 20, width: '100%', maxWidth: 480, alignSelf: 'center',
+    borderWidth: 1, borderColor: '#EDE9FE',
+    shadowColor: '#7c3aed', shadowOffset: { width: 0, height: 12 }, shadowOpacity: 0.22, shadowRadius: 24,
+  },
+  modalTitle: { fontSize: 17, fontWeight: '800', color: '#1e1b4b', marginBottom: 12 },
+  mLabel: { fontSize: 11, fontWeight: '700', color: '#6d28d9', marginTop: 10, marginBottom: 4, textTransform: 'uppercase' },
+  mInput: {
+    borderWidth: 1.5, borderColor: '#EDE9FE', borderRadius: 10, padding: 10,
+    fontSize: 13, color: '#1e1b4b', backgroundColor: '#F8F7FF',
+  },
+  twoInputRow: { flexDirection: 'row', gap: 10 },
+  switchRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8, marginBottom: 4 },
+  switchPill: {
+    paddingHorizontal: 12, paddingVertical: 7, borderRadius: 18,
+    backgroundColor: '#F8F7FF', borderWidth: 1.5, borderColor: '#EDE9FE',
+  },
+  switchPillActive: { backgroundColor: '#7c3aed', borderColor: '#7c3aed' },
+  switchPillText: { fontSize: 12, fontWeight: '700', color: '#6b5f8d' },
+  switchPillTextActive: { color: '#fff' },
+  presetRow: { flexDirection: 'row', gap: 8, marginTop: 6 },
+  presetChip: {
+    paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16,
+    backgroundColor: '#F8F7FF', borderWidth: 1, borderColor: '#EDE9FE',
+  },
+  presetChipActive: { backgroundColor: '#7c3aed', borderColor: '#7c3aed' },
+  presetChipText: { fontSize: 12, fontWeight: '700', color: '#6b5f8d' },
+  presetChipTextActive: { color: '#fff' },
+  paidToggle: { marginTop: 12, alignItems: 'center', paddingVertical: 9, borderRadius: 10 },
+  modalBtns: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 16 },
+  mCancel: {
+    paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10,
+    backgroundColor: '#F3F2FF', borderWidth: 1, borderColor: '#EDE9FE',
+  },
+  mCancelText: { color: '#6b5f8d', fontWeight: '700' },
+  mConfirm: { paddingHorizontal: 18, paddingVertical: 10, borderRadius: 10, backgroundColor: '#7c3aed' },
+  mConfirmText: { color: '#fff', fontWeight: '800' },
+});

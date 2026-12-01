@@ -1,22 +1,22 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet,
   SafeAreaView, Platform, useWindowDimensions, ActivityIndicator,
+  Animated,
 } from 'react-native';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import HomeScreen from './src/screens/HomeScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import ReviewScreen from './src/screens/ReviewScreen';
+import RentalScreen from './src/screens/RentalScreen';
+import AdminScreen from './src/screens/AdminScreen';
 import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 
-type Tab = 'annotate' | 'history' | 'review';
+type Tab = 'annotate' | 'history' | 'review' | 'rent' | 'admin';
 
-const NAV_ITEMS: { key: Tab; label: string; icon: string }[] = [
-  { key: 'annotate', label: 'Annotate', icon: 'A' },
-  { key: 'history',  label: 'History',  icon: 'H' },
-  { key: 'review',   label: 'Review',   icon: 'R' },
-];
+const SIDEBAR_W = 230;
+const SIDEBAR_COLLAPSED = 0;
 
 // ── Inner app (wrapped by AuthProvider) ────────────────────────────────────
 function AppInner() {
@@ -24,7 +24,35 @@ function AppInner() {
   const [activeTab, setActiveTab] = useState<Tab>('annotate');
   const [showRegister, setShowRegister] = useState(false);
   const { width } = useWindowDimensions();
-  const isSidebar = Platform.OS === 'web' && width >= 768;
+  const canSidebar = Platform.OS === 'web' && width >= 768;
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const sidebarAnim = useRef(new Animated.Value(SIDEBAR_W)).current;
+  const isAdmin = user?.role === 'admin';
+
+  useEffect(() => {
+    Animated.timing(sidebarAnim, {
+      toValue: sidebarOpen ? SIDEBAR_W : SIDEBAR_COLLAPSED,
+      duration: 240,
+      useNativeDriver: false,
+    }).start();
+  }, [sidebarOpen]);
+
+  const toggleSidebar = () => setSidebarOpen((v) => !v);
+
+  const navItems = useMemo(() => {
+    const base: { key: Tab; label: string; letter: string }[] = [
+      { key: 'annotate', label: 'Annotate',    letter: 'A' },
+      { key: 'history',  label: 'History',     letter: 'H' },
+      { key: 'review',   label: 'Review',      letter: 'R' },
+      { key: 'rent',     label: 'ID Rent',     letter: 'I' },
+    ];
+    if (isAdmin) {
+      base.push({ key: 'admin', label: 'Admin Panel', letter: 'P' });
+    }
+    return base;
+  }, [isAdmin]);
+
+  const currentTab: Tab = activeTab === 'admin' && !isAdmin ? 'annotate' : activeTab;
 
   // Loading state while AsyncStorage hydrates
   if (isLoading) {
@@ -33,7 +61,7 @@ function AppInner() {
         <View style={styles.logoBox}>
           <Text style={styles.logoText}>LAT</Text>
         </View>
-        <ActivityIndicator size="large" color="#1a73e8" style={{ marginTop: 24 }} />
+        <ActivityIndicator size="large" color="#7c3aed" style={{ marginTop: 24 }} />
         <Text style={styles.loadingText}>Loading…</Text>
       </View>
     );
@@ -47,33 +75,51 @@ function AppInner() {
     return <LoginScreen onSwitchToRegister={() => setShowRegister(true)} />;
   }
 
+  const pageTitles: Record<Tab, { title: string; sub: string }> = {
+    annotate: { title: 'Annotate & Translate', sub: 'Upload documents or paste text, detect entities, translate and verify output' },
+    history:  { title: 'Annotation History', sub: 'Browse, search and export your saved annotations' },
+    review:   { title: 'Human Verification Queue', sub: 'Review, edit and approve or reject saved annotations' },
+    rent:     { title: 'ID Rent & Quota', sub: 'Check your rented ID validity, usage limits and request renewals' },
+    admin:    { title: 'Admin Panel', sub: 'Manage user accounts, generate rental IDs, approve requests and view logs' },
+  };
+
   // Logged in → show main app
   return (
     <SafeAreaView style={styles.root}>
 
-      {/* TOP HEADER */}
+      {/* TOP HEADER — glass effect */}
       <View style={styles.header}>
         <View style={styles.headerLeft}>
+          {/* Sidebar toggle */}
+          {canSidebar && (
+            <TouchableOpacity style={styles.toggleBtn} onPress={toggleSidebar} activeOpacity={0.7}>
+              <View style={styles.hamburger}>
+                <View style={styles.hamburgerLine} />
+                <View style={[styles.hamburgerLine, { width: sidebarOpen ? 18 : 14 }]} />
+                <View style={styles.hamburgerLine} />
+              </View>
+            </TouchableOpacity>
+          )}
           <View style={styles.logoBox}>
             <Text style={styles.logoText}>LAT</Text>
           </View>
           <View>
             <Text style={styles.headerTitle}>Language Annotation Tool</Text>
-            <Text style={styles.headerSub}>NER · Translation · Export</Text>
+            <Text style={styles.headerSub}>NER  ·  Translation  ·  Verification  ·  Export</Text>
           </View>
         </View>
 
         <View style={styles.headerRight}>
           {/* Top-bar tabs (only on small / mobile) */}
-          {!isSidebar && (
+          {!canSidebar && (
             <View style={styles.headerTabs}>
-              {NAV_ITEMS.map((item) => (
+              {navItems.map((item) => (
                 <TouchableOpacity
                   key={item.key}
-                  style={[styles.headerTab, activeTab === item.key && styles.headerTabActive]}
+                  style={[styles.headerTab, currentTab === item.key && styles.headerTabActive]}
                   onPress={() => setActiveTab(item.key)}
                 >
-                  <Text style={[styles.headerTabText, activeTab === item.key && styles.headerTabTextActive]}>
+                  <Text style={[styles.headerTabText, currentTab === item.key && styles.headerTabTextActive]}>
                     {item.label}
                   </Text>
                 </TouchableOpacity>
@@ -81,9 +127,22 @@ function AppInner() {
             </View>
           )}
 
-          {/* User info + logout */}
+          {/* User info + role/rent badge + logout */}
           <View style={styles.userArea}>
-            <Text style={styles.userGreeting}>👤 {user?.username}</Text>
+            <View style={styles.userChip}>
+              <Text style={styles.userGreeting}>@{user?.username}</Text>
+              {isAdmin ? (
+                <View style={styles.adminBadge}>
+                  <Text style={styles.adminBadgeText}>ADMIN</Text>
+                </View>
+              ) : user?.is_rented ? (
+                <View style={styles.rentedBadge}>
+                  <Text style={styles.rentedBadgeText}>
+                    {user.rent_days_left !== null && user.rent_days_left !== undefined ? `${user.rent_days_left}d` : 'RENTED'}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <TouchableOpacity style={styles.logoutBtn} onPress={logout}>
               <Text style={styles.logoutBtnText}>Logout</Text>
             </TouchableOpacity>
@@ -91,57 +150,73 @@ function AppInner() {
         </View>
       </View>
 
+      {/* EXPIRY / QUOTA WARNING BANNER */}
+      {user?.rent_warning ? (
+        <View style={styles.warningStrip}>
+          <Text style={styles.warningStripText}>{user.rent_warning}</Text>
+          <TouchableOpacity style={styles.warningStripBtn} onPress={() => setActiveTab('rent')}>
+            <Text style={styles.warningStripBtnText}>Renew / View Plan</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {/* BODY: sidebar + content */}
       <View style={styles.body}>
 
-        {/* SIDEBAR — web wide screens only */}
-        {isSidebar && (
-          <View style={styles.sidebar}>
-            <Text style={styles.sidebarSection}>Navigation</Text>
-            {NAV_ITEMS.map((item) => (
-              <TouchableOpacity
-                key={item.key}
-                style={[styles.navItem, activeTab === item.key && styles.navItemActive]}
-                onPress={() => setActiveTab(item.key)}
-              >
-                <View style={[styles.navIcon, activeTab === item.key && styles.navIconActive]}>
-                  <Text style={[styles.navIconText, activeTab === item.key && styles.navIconTextActive]}>
-                    {item.icon}
+        {/* SIDEBAR — animated, glass effect */}
+        {canSidebar && (
+          <Animated.View style={[styles.sidebar, { width: sidebarAnim }]}>
+            <Animated.View style={[styles.sidebarInner, {
+              opacity: sidebarAnim.interpolate({ inputRange: [0, SIDEBAR_W * 0.4, SIDEBAR_W], outputRange: [0, 0, 1] }),
+            }]}>
+              <Text style={styles.sidebarSection}>WORKSPACE</Text>
+              {navItems.map((item) => (
+                <TouchableOpacity
+                  key={item.key}
+                  style={[styles.navItem, currentTab === item.key && styles.navItemActive]}
+                  onPress={() => setActiveTab(item.key)}
+                  activeOpacity={0.7}
+                >
+                  <View style={[styles.navIcon, currentTab === item.key && styles.navIconActive]}>
+                    <Text style={[styles.navIconText, currentTab === item.key && styles.navIconTextActive]}>
+                      {item.letter}
+                    </Text>
+                  </View>
+                  <Text style={[styles.navLabel, currentTab === item.key && styles.navLabelActive]}>
+                    {item.label}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+
+              {/* Sidebar footer */}
+              <View style={styles.sidebarFooter}>
+                <View style={[styles.statusDot, user?.is_rented && (user?.rent_days_left ?? 99) <= 3 && { backgroundColor: '#f59e0b' }]} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.sidebarFooterText} numberOfLines={1}>
+                    {user?.username || 'Connected'}
+                  </Text>
+                  <Text style={styles.sidebarFooterSub} numberOfLines={1}>
+                    {isAdmin ? 'Administrator' : user?.is_rented ? `Rented · ${user.rent_days_left ?? 0}d left` : 'Standard Account'}
                   </Text>
                 </View>
-                <Text style={[styles.navLabel, activeTab === item.key && styles.navLabelActive]}>
-                  {item.label}
-                </Text>
-              </TouchableOpacity>
-            ))}
-
-            {/* Sidebar footer */}
-            <View style={styles.sidebarFooter}>
-              <View style={styles.statusDot} />
-              <Text style={styles.sidebarFooterText}>
-                {user?.username ? `${user.username}` : 'Connected'}
-              </Text>
-            </View>
-          </View>
+              </View>
+            </Animated.View>
+          </Animated.View>
         )}
 
         {/* MAIN CONTENT */}
         <View style={styles.content}>
-          {/* Page title bar */}
+          {/* Page title bar — glass effect */}
           <View style={styles.pageTitleBar}>
-            <Text style={styles.pageTitle}>
-              {activeTab === 'annotate' ? 'Annotate Text' : activeTab === 'review' ? 'Human Verification Queue' : 'Annotation History'}
-            </Text>
-            <Text style={styles.pageSubtitle}>
-              {activeTab === 'annotate'
-                ? 'Upload or type text to detect entities and translate'
-                : activeTab === 'review'
-                ? 'Review, edit and approve annotations'
-                : 'Browse, search and export saved annotations'}
-            </Text>
+            <Text style={styles.pageTitle}>{pageTitles[currentTab].title}</Text>
+            <Text style={styles.pageSubtitle}>{pageTitles[currentTab].sub}</Text>
           </View>
 
-          {activeTab === 'annotate' ? <HomeScreen /> : activeTab === 'review' ? <ReviewScreen /> : <HistoryScreen />}
+          {currentTab === 'annotate' ? <HomeScreen /> :
+           currentTab === 'history'  ? <HistoryScreen /> :
+           currentTab === 'review'   ? <ReviewScreen /> :
+           currentTab === 'rent'     ? <RentalScreen /> :
+           <AdminScreen />}
         </View>
       </View>
     </SafeAreaView>
@@ -174,12 +249,13 @@ const styles = StyleSheet.create({
 
   root: {
     flex: 1,
-    backgroundColor: '#F3F2FF',
+    backgroundColor: '#EEEDF8',
   },
 
-  // ── HEADER
+  // ── HEADER (glass)
   header: {
-    backgroundColor: '#ffffff',
+    backgroundColor: 'rgba(255,255,255,0.72)',
+    ...(Platform.OS === 'web' ? { backdropFilter: 'blur(18px)', WebkitBackdropFilter: 'blur(18px)' } as any : {}),
     paddingVertical: 0,
     paddingHorizontal: 24,
     flexDirection: 'row',
@@ -187,11 +263,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     height: 64,
     borderBottomWidth: 1,
-    borderBottomColor: '#E8E6FF',
-    elevation: 0,
+    borderBottomColor: 'rgba(124,58,237,0.08)',
     shadowColor: '#7c3aed',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.07,
+    shadowOpacity: 0.06,
     shadowRadius: 12,
     zIndex: 100,
   },
@@ -205,10 +280,31 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  logoBox: {
-    width: 38,
-    height: 38,
+
+  // Hamburger toggle
+  toggleBtn: {
+    width: 36,
+    height: 36,
     borderRadius: 10,
+    backgroundColor: 'rgba(124,58,237,0.07)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  hamburger: {
+    gap: 4,
+    alignItems: 'center',
+  },
+  hamburgerLine: {
+    width: 18,
+    height: 2,
+    borderRadius: 2,
+    backgroundColor: '#7c3aed',
+  },
+
+  logoBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
     backgroundColor: '#7c3aed',
     justifyContent: 'center',
     alignItems: 'center',
@@ -220,7 +316,7 @@ const styles = StyleSheet.create({
   logoText: {
     color: '#fff',
     fontWeight: '900',
-    fontSize: 13,
+    fontSize: 14,
     letterSpacing: 0.5,
   },
   headerTitle: {
@@ -230,7 +326,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.2,
   },
   headerSub: {
-    color: '#a78bfa',
+    color: '#8b7bb8',
     fontSize: 11,
     marginTop: 1,
     fontWeight: '500',
@@ -238,9 +334,10 @@ const styles = StyleSheet.create({
   headerTabs: {
     flexDirection: 'row',
     gap: 4,
+    flexWrap: 'wrap',
   },
   headerTab: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 20,
   },
@@ -248,9 +345,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#7c3aed',
   },
   headerTabText: {
-    color: '#a78bfa',
+    color: '#8b7bb8',
     fontWeight: '600',
-    fontSize: 13,
+    fontSize: 12,
   },
   headerTabTextActive: {
     color: '#fff',
@@ -261,23 +358,88 @@ const styles = StyleSheet.create({
     gap: 8,
     marginLeft: 8,
   },
+  userChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(124,58,237,0.06)',
+    ...(Platform.OS === 'web' ? { backdropFilter: 'blur(8px)' } as any : {}),
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: 'rgba(124,58,237,0.1)',
+  },
   userGreeting: {
     color: '#6d28d9',
     fontSize: 13,
-    fontWeight: '600',
+    fontWeight: '700',
+  },
+  adminBadge: {
+    backgroundColor: '#7c3aed',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 10,
+  },
+  adminBadgeText: {
+    color: '#fff',
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  rentedBadge: {
+    backgroundColor: '#EDE9FE',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 10,
+  },
+  rentedBadgeText: {
+    color: '#6d28d9',
+    fontSize: 10,
+    fontWeight: '800',
   },
   logoutBtn: {
-    backgroundColor: '#fdf2f8',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 20,
+    backgroundColor: 'rgba(236,72,153,0.08)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 22,
     borderWidth: 1,
-    borderColor: '#fbcfe8',
+    borderColor: 'rgba(236,72,153,0.15)',
   },
   logoutBtnText: {
     color: '#ec4899',
     fontSize: 12,
     fontWeight: '700',
+  },
+
+  warningStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#fffbeb',
+    borderBottomWidth: 1,
+    borderBottomColor: '#fde68a',
+    paddingHorizontal: 24,
+    paddingVertical: 8,
+    gap: 12,
+    flexWrap: 'wrap',
+  },
+  warningStripText: {
+    color: '#92400e',
+    fontSize: 13,
+    fontWeight: '700',
+    flex: 1,
+  },
+  warningStripBtn: {
+    backgroundColor: '#f59e0b',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 16,
+  },
+  warningStripBtnText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '800',
   },
 
   // ── BODY
@@ -286,26 +448,30 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
 
-  // ── SIDEBAR
+  // ── SIDEBAR (glass, animated)
   sidebar: {
-    width: 210,
-    backgroundColor: '#ffffff',
-    paddingTop: 28,
-    paddingHorizontal: 14,
+    overflow: 'hidden',
+    backgroundColor: 'rgba(255,255,255,0.55)',
+    ...(Platform.OS === 'web' ? { backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)' } as any : {}),
     borderRightWidth: 1,
-    borderRightColor: '#EDE9FE',
+    borderRightColor: 'rgba(124,58,237,0.08)',
     shadowColor: '#7c3aed',
     shadowOffset: { width: 2, height: 0 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
+    shadowOpacity: 0.04,
+    shadowRadius: 10,
+  },
+  sidebarInner: {
+    width: SIDEBAR_W,
+    paddingTop: 24,
+    paddingHorizontal: 14,
+    flex: 1,
   },
   sidebarSection: {
     fontSize: 10,
-    fontWeight: '700',
-    color: '#c4b5fd',
-    letterSpacing: 1.5,
-    textTransform: 'uppercase',
-    marginBottom: 12,
+    fontWeight: '800',
+    color: '#a78bfa',
+    letterSpacing: 1.8,
+    marginBottom: 16,
     paddingLeft: 10,
   },
   navItem: {
@@ -318,13 +484,14 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   navItemActive: {
-    backgroundColor: '#EDE9FE',
+    backgroundColor: 'rgba(124,58,237,0.1)',
+    ...(Platform.OS === 'web' ? { backdropFilter: 'blur(6px)' } as any : {}),
   },
   navIcon: {
-    width: 30,
-    height: 30,
-    borderRadius: 8,
-    backgroundColor: '#F3F2FF',
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    backgroundColor: 'rgba(243,242,255,0.8)',
     justifyContent: 'center',
     alignItems: 'center',
   },
@@ -336,21 +503,21 @@ const styles = StyleSheet.create({
     shadowRadius: 6,
   },
   navIconText: {
-    color: '#a78bfa',
+    color: '#8b7bb8',
     fontWeight: '700',
-    fontSize: 12,
+    fontSize: 13,
   },
   navIconTextActive: {
     color: '#fff',
   },
   navLabel: {
-    color: '#7c6f9e',
+    color: '#6b5f8d',
     fontSize: 14,
-    fontWeight: '500',
+    fontWeight: '600',
   },
   navLabelActive: {
     color: '#6d28d9',
-    fontWeight: '700',
+    fontWeight: '800',
   },
   sidebarFooter: {
     position: 'absolute',
@@ -359,38 +526,45 @@ const styles = StyleSheet.create({
     right: 14,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#F3F2FF',
-    borderRadius: 12,
+    gap: 10,
+    backgroundColor: 'rgba(255,255,255,0.65)',
+    ...(Platform.OS === 'web' ? { backdropFilter: 'blur(10px)' } as any : {}),
+    borderRadius: 14,
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderWidth: 1,
-    borderColor: '#EDE9FE',
+    borderColor: 'rgba(124,58,237,0.08)',
   },
   statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    width: 9,
+    height: 9,
+    borderRadius: 5,
     backgroundColor: '#10b981',
   },
   sidebarFooterText: {
-    color: '#7c3aed',
+    color: '#1e1b4b',
     fontSize: 12,
+    fontWeight: '700',
+  },
+  sidebarFooterSub: {
+    color: '#8b7bb8',
+    fontSize: 10,
     fontWeight: '600',
   },
 
   // ── CONTENT
   content: {
     flex: 1,
-    backgroundColor: '#F3F2FF',
+    backgroundColor: '#EEEDF8',
   },
   pageTitleBar: {
-    paddingHorizontal: 24,
+    paddingHorizontal: 28,
     paddingTop: 20,
-    paddingBottom: 14,
-    backgroundColor: '#F3F2FF',
+    paddingBottom: 16,
+    backgroundColor: 'rgba(255,255,255,0.45)',
+    ...(Platform.OS === 'web' ? { backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)' } as any : {}),
     borderBottomWidth: 1,
-    borderBottomColor: '#EDE9FE',
+    borderBottomColor: 'rgba(124,58,237,0.06)',
   },
   pageTitle: {
     fontSize: 22,
@@ -400,7 +574,7 @@ const styles = StyleSheet.create({
   },
   pageSubtitle: {
     fontSize: 13,
-    color: '#a78bfa',
+    color: '#8b7bb8',
     marginTop: 3,
     fontWeight: '500',
   },

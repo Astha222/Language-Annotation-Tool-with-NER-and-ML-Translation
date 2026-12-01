@@ -67,6 +67,7 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
         <TextInput
           style={styles.input}
           placeholder="Username"
+          placeholderTextColor="#a78bfa"
           value={username}
           onChangeText={setUsername}
           autoCapitalize="none"
@@ -75,6 +76,7 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
         <TextInput
           style={styles.input}
           placeholder="Email"
+          placeholderTextColor="#a78bfa"
           value={email}
           onChangeText={setEmail}
           autoCapitalize="none"
@@ -84,6 +86,7 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
         <TextInput
           style={styles.input}
           placeholder="Password"
+          placeholderTextColor="#a78bfa"
           value={password}
           onChangeText={setPassword}
           secureTextEntry
@@ -92,6 +95,7 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
         <TextInput
           style={styles.input}
           placeholder="Confirm Password"
+          placeholderTextColor="#a78bfa"
           value={confirmPassword}
           onChangeText={setConfirmPassword}
           secureTextEntry
@@ -151,10 +155,11 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   headerSub: {
-    color: '#a78bfa',
+    color: '#8b7bb8',
     fontSize: 14,
     fontWeight: '500',
   },
+
   form: {
     backgroundColor: '#ffffff',
     borderRadius: 24,

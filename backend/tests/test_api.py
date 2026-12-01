@@ -374,4 +374,3 @@ class TestIndependentNerAndTranslation:
         assert res["result"]["mode"] == "translate"
         assert res["result"]["entity_total"] == 0
         assert res["result"]["translated_chars"] > 0
-
