@@ -136,3 +136,14 @@ def test_a_fallback_translation_is_not_cached(main_module, providers, azure_on, 
     assert main_module.perform_translation("en", "fr", "Hello world.", used) == "LOC:Hello world." and used == ["local"]
     monkeypatch.setattr(main_module.azure_translator, "translate", lambda s, t, text, *a, **k: "AZ:" + text)
     assert main_module.perform_translation("en", "fr", "Hello world.") == "AZ:Hello world."      # Azure is back: not the stale local one
+
+
+def test_translations_cached_before_the_nukta_fix_are_not_reused(main_module, providers, cache_file, monkeypatch):
+    current = result_cache.SCHEMA_VERSION
+    monkeypatch.setattr(result_cache, "SCHEMA_VERSION", 2)                  # the version that stored damaged translations
+    main_module.perform_translation("bn", "en", "\u09b8\u09ae\u09df")
+    monkeypatch.setattr(result_cache, "SCHEMA_VERSION", current)
+    main_module.perform_translation("bn", "en", "\u09b8\u09ae\u09df")
+    assert len(providers["local"]) == 2                                     # translated again, not read from the cache
+    main_module.perform_translation("bn", "en", "\u09b8\u09ae\u09df")
+    assert len(providers["local"]) == 2                                     # the new result is cached as usual

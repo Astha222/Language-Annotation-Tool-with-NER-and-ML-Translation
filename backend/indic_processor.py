@@ -12,17 +12,21 @@ Needs: regex, sacremoses, indic-nlp-library-itt.
 from typing import Dict, List, Optional, Tuple
 
 import regex as re
-from indicnlp.normalize.indic_normalize import IndicNormalizerFactory
+from indicnlp.normalize.indic_normalize import (BengaliNormalizer, DevanagariNormalizer, GujaratiNormalizer, GurmukhiNormalizer,
+                                                IndicNormalizerFactory, OriyaNormalizer)
 from indicnlp.tokenize import indic_detokenize, indic_tokenize
 from indicnlp.transliterate.unicode_transliterate import UnicodeIndicTransliterator
 from sacremoses import MosesDetokenizer, MosesPunctNormalizer, MosesTokenizer
-from indicnlp.normalize.indic_normalize import DevanagariNormalizer
 
-# Bug in indic-nlp-library-itt 0.1.1: DevanagariNormalizer.NUKTA is the six-character text "\\u093C" instead of the nukta sign, so
+# Bug in indic-nlp-library-itt 0.1.1: the NUKTA of these five normalizers is six characters of text, e.g. "\\u093C" instead of the nukta sign, so
 # decomposing ऱ, ऩ, ऴ, क़ ... wrote a literal backslash escape into the model input (Marathi "शेतकऱ्यांची" -> "शेतकर\\u093C्यांची", found 2026-11-21).
-NUKTA = "\u093c"
-if DevanagariNormalizer.NUKTA != NUKTA:
-    DevanagariNormalizer.NUKTA = NUKTA
+# The first fix covered only Devanagari. Bengali, Assamese, Punjabi and Odia letters such as U+09DF, U+0A36 and U+0B5C were still damaged:
+# 30 of 40 Bengali -> English test translations contained escape text (found 2026-12-01). Gujarati has the same wrong constant.
+for _normalizer_class, _nukta in (
+    (DevanagariNormalizer, "\u093c"), (BengaliNormalizer, "\u09bc"), (GurmukhiNormalizer, "\u0a3c"),
+    (GujaratiNormalizer, "\u0abc"), (OriyaNormalizer, "\u0b3c"),
+):
+    _normalizer_class.NUKTA = _nukta
 
 # FLORES-200 language code -> ISO code used by indic-nlp-library
 _FLORES_CODES = {
@@ -150,7 +154,7 @@ class IndicProcessor:
             tokens = self._en_tok.tokenize(self._en_norm.normalize(sent.strip()), escape=False)
             processed = " ".join(tokens)
         else:
-            normed = self._normalizer(iso).normalize(sent.strip()).replace("\\u093C", NUKTA)   # belt and braces for the bug above
+            normed = self._normalizer(iso).normalize(sent.strip())
             processed = " ".join(indic_tokenize.trivial_tokenize(normed, iso))
             if script not in ("Arab", "Aran", "Olck", "Mtei", "Latn"):
                 processed = self._xlit.transliterate(processed, iso, "hi").replace(" ् ", "्")

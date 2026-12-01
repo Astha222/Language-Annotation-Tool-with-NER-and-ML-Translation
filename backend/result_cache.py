@@ -23,8 +23,9 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2                 # bump when the stored format OR the logic that produced a result changes, so old entries are ignored
-                                   # (2: Chinese/Japanese entities are no longer grown to the whole clause)
+SCHEMA_VERSION = 3                 # bump when the stored format OR the logic that produced a result changes, so old entries are ignored
+                                   # (2: Chinese/Japanese entities are no longer grown to the whole clause;
+                                   # 3: offline translation from Bengali, Assamese, Punjabi and Odia no longer gets escape text)
 _lock = threading.Lock()
 _warned = False
 
