@@ -126,6 +126,11 @@ def _split_line(line: str, limit: int) -> List[str]:
 
 
 # ── model cache ──────────────────────────────────────────────────────────
+def _max_new_tokens(input_ids) -> int:
+    seq_len = input_ids.shape[1] if hasattr(input_ids, "shape") else max((len(x) for x in input_ids), default=0)
+    return min(400, max(64, int(seq_len * 2.5)))
+
+
 class _Engine:
     """One loaded translation direction."""
     def __init__(self, kind: str, src: str, tgt: str):
@@ -172,7 +177,7 @@ class _Engine:
             src_tag, tgt_tag = _tag(src), _tag(tgt)
             pre, maps = self.proc.preprocess_batch(texts, src_tag, tgt_tag)
             enc = self.tok(pre, padding="longest", truncation=True, max_length=512, return_tensors="pt")
-            max_new = min(400, max(64, int(enc["input_ids"].shape[1] * 2.5)))
+            max_new = _max_new_tokens(enc["input_ids"])
             with torch.inference_mode():
                 out = self.model.generate(**enc, num_beams=beams, max_new_tokens=max_new,
                                           repetition_penalty=1.5 if beams > 1 else 1.2, early_stopping=beams > 1)
@@ -181,7 +186,7 @@ class _Engine:
         if self.prefix:
             texts = [f"{self.prefix} {t}" for t in texts]
         enc = self.tok(texts, return_tensors="pt", padding=True, truncation=True, max_length=400)
-        max_new = min(400, max(64, int(enc["input_ids"].shape[1] * 2.5)))
+        max_new = _max_new_tokens(enc["input_ids"])
         with torch.inference_mode():
             out = self.model.generate(**enc, num_beams=beams, max_new_tokens=max_new)
         return self.tok.batch_decode(out, skip_special_tokens=True)
