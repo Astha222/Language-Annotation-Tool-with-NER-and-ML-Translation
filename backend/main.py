@@ -11,7 +11,7 @@ from pymongo.errors import PyMongoError
 from dotenv import load_dotenv
 from typing import List, Optional
 from datetime import datetime, timedelta, timezone
-import os, re, json, logging, unicodedata, secrets, shutil, threading, time, uuid, tempfile, asyncio, requests as http_requests
+import os, re, json, hashlib, hmac, logging, unicodedata, secrets, shutil, threading, time, uuid, tempfile, asyncio, requests as http_requests
 from contextlib import asynccontextmanager
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -85,6 +85,11 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 def get_password_hash(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
+
+def _account_fingerprint(hashed_password: str) -> str:
+    """Ties a login token to one account and its current password: the stored hash is salted, so it is different for a new account that
+    reuses a deleted username (even with the same password) and it changes when the password changes. Keyed, so a token reveals nothing about it."""
+    return hmac.new(JWT_SECRET.encode("utf-8"), b"account:" + hashed_password.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 def create_access_token(data: dict) -> str:
     payload = data.copy()
@@ -181,6 +186,7 @@ class JobDB(Base):
     filename    = Column(String(255))
     source_lang = Column(String(16))
     target_lang = Column(String(16))
+    mode        = Column(String(16), default="both")      # ner | translate | both
     status      = Column(String(16), index=True)          # queued | running | done | error | cancelled
     stage       = Column(String(255))
     progress    = Column(Float, default=0.0)
@@ -200,6 +206,9 @@ _COLUMN_MIGRATIONS = [
     ("review_notes",  "TEXT"),
     ("reviewed_by",   "VARCHAR(100)"),
     ("reviewed_at",   "VARCHAR(50)"),
+]
+_JOB_COLUMN_MIGRATIONS = [
+    ("mode", "VARCHAR(16) DEFAULT 'both'"),
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
@@ -230,11 +239,16 @@ def _add_missing_columns():
     try:
         _migrate_table("annotations", _COLUMN_MIGRATIONS)
         _migrate_table("users", _USER_COLUMN_MIGRATIONS)
+        _migrate_table("jobs", _JOB_COLUMN_MIGRATIONS)
     except Exception as e:
         logger.warning(f"Migration check: {e}")
 
 def seed_admin_from_env():
-    """Create or promote the configured admin account from ADMIN_USERNAME / ADMIN_PASSWORD in .env."""
+    """Create the configured admin account (ADMIN_USERNAME / ADMIN_PASSWORD), or promote an existing account with that name.
+
+    Registration is open, so anyone may have taken the name first: an existing account is promoted only if ADMIN_PASSWORD is its password.
+    An account that is already an admin is left as it is (its password may have been changed in the admin panel), only re-enabled.
+    """
     username = os.getenv("ADMIN_USERNAME", "").strip()
     password = os.getenv("ADMIN_PASSWORD", "")
     email    = os.getenv("ADMIN_EMAIL", "").strip().lower() or (f"{username}@annotationtool.local" if username else "")
@@ -248,6 +262,12 @@ def seed_admin_from_env():
         existing = db.query(UserDB).filter(func.lower(UserDB.username) == username.lower()).first()
         now_iso = datetime.now(timezone.utc).isoformat()
         if existing:
+            if existing.role != "admin" and not verify_password(password, existing.hashed_password):
+                logger.error(
+                    f"ADMIN_USERNAME '{username}' already belongs to an account whose password is not ADMIN_PASSWORD, so it was NOT made admin. "
+                    "Choose another ADMIN_USERNAME, or set ADMIN_PASSWORD to that account's password if it is yours."
+                )
+                return
             changed = False
             if existing.role != "admin":
                 existing.role = "admin"
@@ -565,6 +585,9 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise exc
     user = db.query(UserDB).filter(UserDB.username == username).first()
     if not user:
+        raise exc
+    # A token issued for a deleted account (or before a password change) must not open the account that has this username now
+    if not hmac.compare_digest(str(payload.get("acc") or "").encode("utf-8"), _account_fingerprint(user.hashed_password).encode("utf-8")):
         raise exc
     if user.is_active is False:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been disabled by an administrator.")
@@ -1025,7 +1048,7 @@ _ner_load_lock = threading.Lock()       # one model load at a time, so two reque
 
 def _ner_max_models() -> int:
     try:
-        return max(0, int(os.getenv("NER_MAX_MODELS", "4")))
+        return max(0, int(os.getenv("NER_MAX_MODELS", "2")))
     except ValueError:
         return 2
 
@@ -1208,6 +1231,13 @@ def normalize_lang(code: str) -> str:
 
 DEVANAGARI_LANGS = {"hi", "mr", "ne"}         # the Devanagari languages langdetect knows
 
+SHORT_TEXT_WORDS = 8
+
+def _short_plain_latin(text: str) -> bool:
+    """Fewer than SHORT_TEXT_WORDS words, and every letter is a-z: too little for langdetect, and nothing in it rules out English."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and all(ch.isascii() for ch in letters) and len(text.split()) < SHORT_TEXT_WORDS
+
 def detect_language(text: str) -> Optional[str]:
     """Return the detected base language code, or None if detection fails.
 
@@ -1217,6 +1247,10 @@ def detect_language(text: str) -> Optional[str]:
     Indian scripts are decided by the script first (script_lang.py): Odia, Punjabi, Gujarati, Tamil, Telugu, Kannada and Malayalam each have their
     own script, Bengali script is Bengali or Assamese (Assamese letters), and Devanagari goes to langdetect (Hindi / Marathi / Nepali) with Hindi as
     the fallback. Before this, Odia made langdetect fail, so Odia text was treated as English.
+
+    langdetect often gives short English text a language that the offline translator does not have (EWT test set: 41% of 1-2 word sentences, 32% of 3-4,
+    13% of 5-7, 7% of 8-11, 0.5% of 12 or more), so short text in plain a-z letters then counts as English. Other text keeps its language: Italian,
+    Portuguese, Dutch, Korean, ... have the multilingual NER model, and Azure translates them.
     """
     if hinglish.is_romanized_hindi(text):
         return "hi"
@@ -1230,7 +1264,7 @@ def detect_language(text: str) -> Optional[str]:
         lang = None
     if script == "deva" and lang not in DEVANAGARI_LANGS:
         return "hi"                                 # Devanagari text that langdetect could not place (or placed outside Devanagari languages)
-    if lang and lang not in local_translator.SUPPORTED_LANGS:
+    if lang and lang not in local_translator.SUPPORTED_LANGS and _short_plain_latin(text):
         return "en"
     return lang
 
@@ -1405,7 +1439,7 @@ def login_user(user: UserLogin, db: Session = Depends(get_db)):
         if _sync_user_rental_expiry(db_user, db) or db_user.rent_status in ("expired", "suspended"):
             msg = "Your rented ID has expired. Please contact the administrator to renew." if db_user.rent_status == "expired" else "Your rented ID is currently suspended."
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
-    return {"access_token": create_access_token({"sub": db_user.username}), "token_type": "bearer"}
+    return {"access_token": create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password)}), "token_type": "bearer"}
 
 @app.get("/api/auth/me", response_model=UserOut)
 def get_me(current_user: UserDB = Depends(get_current_user)):
@@ -1824,7 +1858,7 @@ def _purge_old():
 ACTIVE_JOB_STATES = ("queued", "running")
 MAX_JOB_ATTEMPTS = 2                # a job interrupted by a restart is restarted once automatically; after that the user restarts it
 JOB_SAVE_INTERVAL = 2.0             # seconds between progress writes (status changes are always written at once)
-_JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "status", "stage", "progress", "error",
+_JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "mode", "status", "stage", "progress", "error",
                "warnings", "result", "attempts", "created")
 
 def _save_job(job: dict, force: bool = False):
@@ -1855,7 +1889,7 @@ def _save_job(job: dict, force: bool = False):
 
 def _job_from_row(row: JobDB) -> dict:
     return {"id": row.id, "user_id": row.user_id, "doc_id": row.doc_id, "filename": row.filename, "source_lang": row.source_lang,
-            "target_lang": row.target_lang, "status": row.status, "stage": row.stage, "progress": row.progress or 0.0,
+            "target_lang": row.target_lang, "mode": row.mode or "both", "status": row.status, "stage": row.stage, "progress": row.progress or 0.0,
             "error": row.error, "warnings": json.loads(row.warnings or "[]"), "result": json.loads(row.result) if row.result else None,
             "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False}
 
@@ -2804,6 +2838,8 @@ def admin_decide_rental_request(
 ):
     if body.decision not in ("approved", "rejected"):
         raise HTTPException(status_code=400, detail="Decision must be 'approved' or 'rejected'")
+    if body.duration_days is not None and body.duration_days > 3650:
+        raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
     req_row = db.query(RentalRequestDB).filter(RentalRequestDB.id == req_id).first()
     if not req_row:
         raise HTTPException(status_code=404, detail="Rental request not found")

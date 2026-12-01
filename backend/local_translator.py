@@ -212,7 +212,7 @@ def _engine(src: str, tgt: str) -> _Engine:
     logger.info(f"[TIMING] Loaded translation engine {kind}:{key[0]}->{key[1]} in {load_time:.2f}s")
     _engines[key] = eng
     try:
-        limit = max(1, int(os.getenv("LOCAL_MT_MAX_LOADED", "6")))
+        limit = max(1, int(os.getenv("LOCAL_MT_MAX_LOADED", "2")))
     except ValueError:
         limit = 2
     while len(_engines) > limit:
