@@ -66,6 +66,10 @@ services:
       AZURE_TRANSLATOR_ENDPOINT: ${AZURE_TRANSLATOR_ENDPOINT:-}
       # Hugging Face READ token, only while the English model's repository is private (otherwise English uses the fallback model)
       HF_TOKEN: ${HF_TOKEN:-}
+      # Admin account seeded on startup when both ADMIN_USERNAME and ADMIN_PASSWORD are set in .env
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
     ports:
       - "8000:8000"
     volumes:
