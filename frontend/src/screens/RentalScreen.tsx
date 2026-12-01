@@ -24,6 +24,19 @@ interface RentalRequestItem {
 
 const PRESET_DAYS = [7, 15, 30, 90];
 
+const PERMISSION_LABELS: Record<string, string> = {
+  'ner.run': 'Find entities (NER)',
+  'translate.run': 'Translate text',
+  'annotations.view': 'See your annotations',
+  'annotations.save': 'Save annotations',
+  'annotations.edit': 'Edit, review and delete your annotations',
+  'documents.upload': 'Upload documents',
+  'export.use': 'Export your annotations',
+  'shared.view': 'See items shared with you (coming later)',
+  'tasks.work': 'Work on assigned tasks (coming later)',
+  'files.download': 'Download shared files (coming later)',
+};
+
 export default function RentalScreen() {
   const { token, user, refreshUser } = useAuth();
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
@@ -128,10 +141,27 @@ export default function RentalScreen() {
               isRented && user?.rent_status === 'active' ? styles.textActive :
               isRented && user?.rent_status === 'expired' ? styles.textExpired : styles.textStandard,
             ]}>
-              {isRented ? `RENTED · ${(user?.rent_status || 'active').toUpperCase()}` : 'STANDARD ACCOUNT'}
+              {isRented ? `RENTED · ${(user?.rent_status || 'active').toUpperCase()}`
+                : user?.access_state === 'pending' ? 'WAITING FOR APPROVAL' : 'STANDARD ACCOUNT'}
             </Text>
           </View>
         </View>
+
+        {user?.access_message ? (
+          <View style={styles.warningBanner}>
+            <Text style={styles.warningBannerText}>{user.access_message}</Text>
+          </View>
+        ) : null}
+        <Text style={styles.standardDesc}>
+          Access policy: {user?.access_policy_label || 'No access'}.{' '}
+          {user?.permissions?.length
+            ? `You can: ${user.permissions.map((p) => PERMISSION_LABELS[p] || p).join(', ')}.`
+            : 'No feature is open for you right now. Press Refresh below to check again.'}
+        </Text>
+        <Text style={[styles.standardDesc, { marginTop: 6, marginBottom: 10 }]}>
+          The administrator can see your account details, your activity (which features you use and when, text length, languages)
+          and the work you save.
+        </Text>
 
         {user?.rent_warning ? (
           <View style={styles.warningBanner}>
@@ -166,9 +196,16 @@ export default function RentalScreen() {
           </View>
         ) : (
           <Text style={styles.standardDesc}>
-            You currently have a standard account. You can request a time-bound Rented ID plan or quota upgrade below.
+            This account is not a rented ID.{user?.can_request_rental ? ' You can request a time-limited rented ID below.' : ''}
           </Text>
         )}
+
+        {isRented ? (
+          <Text style={[styles.standardDesc, { marginTop: 10, marginBottom: 6 }]}>
+            Each successful NER or translation counts as 1 analysis (a document with both counts as 2), and so do its characters.
+            Each analysis can be saved once as a new entry.
+          </Text>
+        ) : null}
 
         {isRented && (maxA || maxC) ? (
           <View style={styles.quotaWrap}>
@@ -200,7 +237,7 @@ export default function RentalScreen() {
 
       {/* Two column layout: Request form + History */}
       <View style={styles.twoCol}>
-        <View style={[styles.card, styles.col]}>
+        {user?.can_request_rental ? (<View style={[styles.card, styles.col]}>
           <Text style={styles.cardTitle}>{isRented ? 'Request Renewal / Extension' : 'Request ID Rent Plan'}</Text>
           <Text style={styles.helperText}>Select a rental duration and submit a request for admin approval.</Text>
 
@@ -235,12 +272,12 @@ export default function RentalScreen() {
             </View>
             <View style={styles.formHalf}>
               <Text style={styles.label}>Max Analyses (opt.)</Text>
-              <TextInput style={styles.input} value={maxAnalyses} onChangeText={setMaxAnalyses} placeholder="Unlimited" placeholderTextColor="#c4b5fd" keyboardType="numeric" />
+              <TextInput style={styles.input} value={maxAnalyses} onChangeText={setMaxAnalyses} placeholder="Admin decides" placeholderTextColor="#c4b5fd" keyboardType="numeric" />
             </View>
           </View>
 
           <Text style={styles.label}>Max Characters (optional)</Text>
-          <TextInput style={styles.input} value={maxChars} onChangeText={setMaxChars} placeholder="Unlimited" placeholderTextColor="#c4b5fd" keyboardType="numeric" />
+          <TextInput style={styles.input} value={maxChars} onChangeText={setMaxChars} placeholder="Admin decides" placeholderTextColor="#c4b5fd" keyboardType="numeric" />
 
           <Text style={styles.label}>Note for Admin (optional)</Text>
           <TextInput
@@ -255,7 +292,7 @@ export default function RentalScreen() {
           <TouchableOpacity style={styles.primaryBtn} onPress={handleSubmit} disabled={submitting}>
             <Text style={styles.primaryBtnText}>{submitting ? 'Submitting…' : 'Send Rent Request'}</Text>
           </TouchableOpacity>
-        </View>
+        </View>) : null}
 
         <View style={[styles.card, styles.col]}>
           <View style={styles.cardHeader}>

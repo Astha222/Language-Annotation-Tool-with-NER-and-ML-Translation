@@ -135,7 +135,7 @@ const EXPORT_OPTIONS: { key: string; label: string }[] = [
 // Main Component
 // ----------------------------------------------------------------
 export default function HistoryScreen() {
-  const { token } = useAuth();
+  const { token, can } = useAuth();
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
@@ -265,7 +265,7 @@ export default function HistoryScreen() {
         </TouchableOpacity>
 
         {/* Export Dropdown */}
-        <View style={styles.exportWrapper}>
+        {can('export.use') ? (<View style={styles.exportWrapper}>
           <TouchableOpacity
             style={styles.exportBtn}
             onPress={() => setShowExportMenu(!showExportMenu)}
@@ -285,7 +285,7 @@ export default function HistoryScreen() {
               ))}
             </View>
           )}
-        </View>
+        </View>) : null}
       </View>
 
       {/* Status / Success Toast Message */}
@@ -387,9 +387,11 @@ export default function HistoryScreen() {
                         )}
 
                         {/* Delete Button */}
-                        <TouchableOpacity style={styles.deleteBtn} onPress={() => handleDelete(item.id)}>
-                          <Text style={styles.deleteBtnText}>Delete Annotation</Text>
-                        </TouchableOpacity>
+                        {can('annotations.edit') ? (
+                          <TouchableOpacity style={styles.deleteBtn} onPress={() => handleDelete(item.id)}>
+                            <Text style={styles.deleteBtnText}>Delete Annotation</Text>
+                          </TouchableOpacity>
+                        ) : null}
                       </View>
                     )}
                   </View>

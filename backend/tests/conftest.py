@@ -165,20 +165,32 @@ def client(main_module):
     return TestClient(main_module.app)
 
 
+def approve(m, username):
+    """New accounts can do nothing. Give this one every permission a normal account can have, so that a test can use the app."""
+    import access_policy
+    db = m.SessionLocal()
+    user = db.query(m.UserDB).filter(m.UserDB.username == username).one()
+    user.access_policy, user.access_extras = "annotator", access_policy.dump_extras(access_policy.EXTRAS)
+    db.commit()
+    db.close()
+
+
 @pytest.fixture
-def auth(client):
-    """Headers for a freshly registered user."""
+def auth(client, main_module):
+    """Headers for a freshly registered and approved user."""
     name = "user" + uuid.uuid4().hex[:8]
     r = client.post("/api/auth/register", json={"username": name, "email": f"{name}@example.com", "password": "password123"})
     assert r.status_code == 201, r.text
+    approve(main_module, name)
     token = client.post("/api/auth/login", json={"username": name, "password": "password123"}).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
-def auth2(client):
+def auth2(client, main_module):
     """A second, unrelated user (for access-control tests)."""
     name = "other" + uuid.uuid4().hex[:8]
     client.post("/api/auth/register", json={"username": name, "email": f"{name}@example.com", "password": "password123"})
+    approve(main_module, name)
     token = client.post("/api/auth/login", json={"username": name, "password": "password123"}).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}

@@ -101,6 +101,11 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
           secureTextEntry
         />
         
+        <Text style={{ fontSize: 12, color: '#6b5f8d', marginBottom: 12, lineHeight: 17 }}>
+          The administrator must approve your account before you can use any feature. The administrator can see your account details,
+          your activity (which features you use and when, text length, languages) and the work you save. By registering you agree to this.
+        </Text>
+
         <TouchableOpacity style={styles.button} onPress={handleRegister} disabled={loading}>
           {loading ? (
             <ActivityIndicator color="#fff" />
