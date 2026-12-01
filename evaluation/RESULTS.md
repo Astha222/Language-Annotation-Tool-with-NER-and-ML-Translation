@@ -1,6 +1,6 @@
 # Measured results
 
-Recorded 2026-10-30 with the scripts in this folder. Read the caveats at the bottom before quoting any number.
+First recorded 2026-10-30 with the scripts in this folder; later sections carry their own dates. Read the caveats at the bottom before quoting any number.
 
 ## Translation, English -> X (WMT24++, 40 segments per language, chrF++; higher is better)
 
@@ -11,17 +11,19 @@ Recorded 2026-10-30 with the scripts in this folder. Read the caveats at the bot
 | German (de) | 53.9 | 61.6 | 7.7 |
 | Spanish (es) | 62.3 | 65.5 | 3.2 |
 | Russian (ru) | 35.8 | 47.6 | 11.8 |
-| Chinese (zh) | 17.8 | 32.0 | 14.2 |
-| Arabic (ar) | 32.1 | 38.6 | 6.5 |
+| Chinese (zh) | 17.8 -> **16.4** (WS1, target token) | 32.0 | 14.2 -> 15.6 |
+| Arabic (ar) | 32.1 -> **30.4** (WS1, target token) | 38.6 | 6.5 -> 8.2 |
 | Japanese (ja) | 4.4 -> **17.9** (WS1, new model) | 38.3 | 33.9 -> 20.4 |
 
-* No segment failed for any provider (0/40 everywhere).
+* **Current offline values** are the ones after the arrows. The Chinese and Arabic changes (WS1, 2026-11-16) are within noise. All offline rows were run again on 2026-12-01 (see "Offline translation: the output limit, and into English"):
+  each is within 0.2 of the current value shown. The Azure column is from October and was not run again for this table, so the gaps compare runs from different dates.
+* No segment failed for any provider (0/40 everywhere, October runs).
 * **Offline Japanese was unusable (4.4) because the model was wrong** (`opus-mt-en-jap` is not Japanese and was only evaluated on
   Bible verses). After WS1 it uses `opus-tatoeba-en-ja`: 17.9 chrF++ (see the WS1 section). Still weak; use Azure for Japanese.
   Offline Chinese is weak (many names and slang are mangled).
 * Offline Hindi (IndicTrans2) is on par with Azure on this sample; the other offline languages (Marian) trail Azure.
-* Offline speed measured on a laptop CPU: roughly 22-37 characters per second for zh/ar/ja.
-* Raw tables: Appendix A.2 (offline zh/ar/ja). The other rows come from `translation_run.log`
+* Offline speed measured on a laptop CPU in October: roughly 22-37 characters per second for zh/ar/ja.
+* Raw tables: Appendix A.2 (offline zh/ar/ja before WS1), A.3 (ja), A.5 (zh) and A.6 (ar) after WS1. The other rows come from `translation_run.log`
   (an out-of-disk error stopped the run before it wrote its table, and the offline zh/ar/ja rows in that log are invalid
   for the same reason; they were re-run).
 
