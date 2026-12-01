@@ -117,7 +117,6 @@ export default function AdminScreen() {
   const [cUsername, setCUsername] = useState('');
   const [cEmail, setCEmail] = useState('');
   const [cPassword, setCPassword] = useState('');
-  const [cRole, setCRole] = useState<'user' | 'admin'>('user');
   const [cIsRented, setCIsRented] = useState(true);
   const [cDays, setCDays] = useState('30');
   const [cPlan, setCPlan] = useState('Standard 30 Days');
@@ -141,7 +140,6 @@ export default function AdminScreen() {
   // Edit User modal
   const [editTarget, setEditTarget] = useState<AdminUser | null>(null);
   const [eEmail, setEEmail] = useState('');
-  const [eRole, setERole] = useState<'user' | 'admin'>('user');
   const [eActive, setEActive] = useState(true);
   const [eNewPassword, setENewPassword] = useState('');
 
@@ -204,7 +202,6 @@ export default function AdminScreen() {
           username: cUsername.trim(),
           email: cEmail.trim() || null,
           password: cPassword.trim() || null,
-          role: cIsRented ? 'user' : cRole,
           is_rented: cIsRented,
           duration_days: parseInt(cDays, 10) || 30,
           plan_name: cPlan.trim() || `${cDays} Days`,
@@ -218,7 +215,7 @@ export default function AdminScreen() {
       setGeneratedCreds({
         username: res.data.user.username,
         password: res.data.generated_password,
-        plan: cIsRented ? `${cDays} Days Rental` : cRole.toUpperCase(),
+        plan: cIsRented ? `${cDays} Days Rental` : 'USER',
       });
       setShowCreateModal(false);
       setCUsername(''); setCEmail(''); setCPassword('');
@@ -243,7 +240,6 @@ export default function AdminScreen() {
   const openEditModal = (u: AdminUser) => {
     setEditTarget(u);
     setEEmail(u.email);
-    setERole(u.role === 'admin' ? 'admin' : 'user');
     setEActive(u.is_active);
     setENewPassword('');
   };
@@ -256,7 +252,6 @@ export default function AdminScreen() {
         `${BACKEND_URL}/api/admin/users/${editTarget.id}`,
         {
           email: eEmail.trim(),
-          role: eRole,
           is_active: eActive,
           new_password: eNewPassword.trim() || null,
         },
@@ -728,7 +723,7 @@ export default function AdminScreen() {
                   <Text style={[styles.switchPillText, cIsRented && styles.switchPillTextActive]}>Generate Rental ID</Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={[styles.switchPill, !cIsRented && styles.switchPillActive]} onPress={() => setCIsRented(false)}>
-                  <Text style={[styles.switchPillText, !cIsRented && styles.switchPillTextActive]}>Standard / Admin User</Text>
+                  <Text style={[styles.switchPillText, !cIsRented && styles.switchPillTextActive]}>Standard User</Text>
                 </TouchableOpacity>
               </View>
 
@@ -741,16 +736,7 @@ export default function AdminScreen() {
               <Text style={styles.mLabel}>Password (leave blank to auto-generate)</Text>
               <TextInput style={styles.mInput} value={cPassword} onChangeText={setCPassword} placeholder="Min 8 chars or leave empty" />
 
-              {!cIsRented ? (
-                <View style={styles.switchRow}>
-                  <TouchableOpacity style={[styles.switchPill, cRole === 'user' && styles.switchPillActive]} onPress={() => setCRole('user')}>
-                    <Text style={[styles.switchPillText, cRole === 'user' && styles.switchPillTextActive]}>Role: User</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={[styles.switchPill, cRole === 'admin' && styles.switchPillActive]} onPress={() => setCRole('admin')}>
-                    <Text style={[styles.switchPillText, cRole === 'admin' && styles.switchPillTextActive]}>Role: Admin</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : (
+              {!cIsRented ? null : (
                 <>
                   <Text style={styles.mLabel}>Duration Presets</Text>
                   <View style={styles.presetRow}>
@@ -877,12 +863,6 @@ export default function AdminScreen() {
             <Text style={styles.mLabel}>Reset Password (optional)</Text>
             <TextInput style={styles.mInput} value={eNewPassword} onChangeText={setENewPassword} placeholder="Leave blank to keep existing" />
             <View style={styles.switchRow}>
-              <TouchableOpacity style={[styles.switchPill, eRole === 'user' && styles.switchPillActive]} onPress={() => setERole('user')}>
-                <Text style={[styles.switchPillText, eRole === 'user' && styles.switchPillTextActive]}>User</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={[styles.switchPill, eRole === 'admin' && styles.switchPillActive]} onPress={() => setERole('admin')}>
-                <Text style={[styles.switchPillText, eRole === 'admin' && styles.switchPillTextActive]}>Admin</Text>
-              </TouchableOpacity>
               <TouchableOpacity style={[styles.switchPill, eActive && styles.actGreen]} onPress={() => setEActive(!eActive)}>
                 <Text style={eActive ? styles.actGreenText : styles.actPinkText}>{eActive ? 'Active' : 'Disabled'}</Text>
               </TouchableOpacity>
