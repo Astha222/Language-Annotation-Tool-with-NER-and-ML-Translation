@@ -203,12 +203,12 @@ _COLUMN_MIGRATIONS = [
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
-    ("is_active",          "BOOLEAN DEFAULT 1"),
-    ("is_rented",          "BOOLEAN DEFAULT 0"),
+    ("is_active",          "BOOLEAN DEFAULT TRUE"),
+    ("is_rented",          "BOOLEAN DEFAULT FALSE"),
     ("rent_status",        "VARCHAR(20) DEFAULT 'none'"),
     ("rent_expires_at",    "VARCHAR(50)"),
     ("rent_amount",        "FLOAT DEFAULT 0"),
-    ("rent_paid",          "BOOLEAN DEFAULT 0"),
+    ("rent_paid",          "BOOLEAN DEFAULT FALSE"),
     ("rent_plan_name",     "VARCHAR(60)"),
     ("rent_max_analyses",  "INTEGER"),
     ("rent_max_chars",     "INTEGER"),
