@@ -14,8 +14,8 @@ RUN npm install
 # Copy application source code
 COPY . .
 
-# Build argument to configure backend API base URL
-ARG EXPO_PUBLIC_API_URL=http://localhost:8000
+# Build argument to configure backend API base URL (empty = auto-detect from browser hostname)
+ARG EXPO_PUBLIC_API_URL=
 ENV EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL
 
 # Export static web bundle to /app/dist

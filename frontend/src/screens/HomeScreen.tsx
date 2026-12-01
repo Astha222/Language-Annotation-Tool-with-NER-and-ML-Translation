@@ -116,7 +116,12 @@ export default function HomeScreen() {
   const langTable = useLanguageTable();            // quality status of each Indian language (GET /api/languages)
   const targetLanguages = offeredLanguages(langTable);
   const sourceLanguages = [{ code: 'auto', name: 'Auto Detect' }, ...targetLanguages];
-  const [loading, setLoading]                   = useState(false);
+  const [nerLoading, setNerLoading]             = useState(false);
+  const [transLoading, setTransLoading]         = useState(false);
+  const [bothLoading, setBothLoading]           = useState(false);
+  const loading = nerLoading || transLoading || bothLoading;
+  const [nerRan, setNerRan]                     = useState(false);
+  const [transRan, setTransRan]                 = useState(false);
   const [nerResults, setNerResults]             = useState<any[]>([]);
   const [translationResult, setTranslationResult] = useState('');
   const [detectedLang, setDetectedLang]         = useState('');
@@ -170,10 +175,31 @@ export default function HomeScreen() {
     setTimeout(() => setToast(null), 3000);
   };
 
+  const lastAnalyzedText = useRef<string | null>(null);
+
   const resetResults = () => {
     setNerResults([]); setTranslationResult(''); setDetectedLang(''); setSaved(false); setSavedId(null);
     setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote('');
+    setNerRan(false); setTransRan(false);
   };
+
+  const handleTextChange = (text: string) => {
+    setInputText(text);
+    if (lastAnalyzedText.current !== null && text !== lastAnalyzedText.current) {
+      resetResults();
+      lastAnalyzedText.current = null;
+    } else if (savedId !== null || nerRan || transRan || nerResults.length > 0 || translationResult) {
+      resetResults();
+      lastAnalyzedText.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (lastAnalyzedText.current !== null && inputText !== lastAnalyzedText.current) {
+      resetResults();
+      lastAnalyzedText.current = null;
+    }
+  }, [inputText]);
 
   const removeDocOnServer = (id: string) => {
     axios.delete(`${BACKEND_URL}/api/documents/${id}`, authHeaders()).catch(() => {});
@@ -181,7 +207,7 @@ export default function HomeScreen() {
 
   const removeDoc = () => {
     if (doc) removeDocOnServer(doc.doc_id);
-    setDoc(null); setUploadedFileName(''); resetResults();
+    setDoc(null); setUploadedFileName(''); lastAnalyzedText.current = null; resetResults();
   };
 
   const uploadDocument = async (file: File) => {
@@ -189,7 +215,7 @@ export default function HomeScreen() {
       showToast(`File too large (max ${MAX_UPLOAD_MB} MB)`, 'error');
       return;
     }
-    setUploading(true); setUploadPct(0); resetResults();
+    setUploading(true); setUploadPct(0); lastAnalyzedText.current = null; resetResults();
     try {
       const form = new FormData();
       form.append('file', file);
@@ -200,6 +226,8 @@ export default function HomeScreen() {
       if (doc) removeDocOnServer(doc.doc_id);       // replacing an earlier upload
       const d: DocInfo = res.data;
       setDoc(d); setInputText(''); setUploadedFileName(d.filename);
+      lastAnalyzedText.current = null;
+      resetResults();
       if (sourceLang === 'auto' && d.detected_language) setDetectedLang(d.detected_language);
       showToast(`"${d.filename}" ready - ${d.chars.toLocaleString()} characters`, 'success');
     } catch (err: any) {
@@ -227,7 +255,10 @@ export default function HomeScreen() {
         reader.onload = (evt) => {
           setDoc(null);
           setUploadedFileName(file.name);
-          setInputText((evt.target?.result as string) || '');
+          const t = (evt.target?.result as string) || '';
+          setInputText(t);
+          lastAnalyzedText.current = null;
+          resetResults();
           showToast(`"${file.name}" loaded`, 'success');
         };
         reader.readAsText(file);
@@ -299,27 +330,75 @@ export default function HomeScreen() {
   // ── uploaded document: background job on the server, polled for progress ──
   const applyJobResult = (j: any) => {
     const res = j.result;
-    const preview: string = res.translated_preview || '';
+    const mode = res.mode || 'both';
     setDetectedLang(res.source_lang);
-    setTranslationResult(preview);
-    setNerResults(res.entities || []);
-    setNerSummary({ total: res.entity_total, unique: res.entity_unique });
     setSavedId(res.annotation_id); setSaved(true);
     setJobWarnings(j.warnings || []);
-    setEngineNote((res.translation_engines || []).join(' + '));
-    if (res.translated_chars > preview.length) {
-      setResultNote(
-        `Showing the first ${preview.length.toLocaleString()} of ${res.translated_chars.toLocaleString()} translated characters. ` +
-        'The full translation is saved in History - use Export to get all of it.'
-      );
+
+    if (mode === 'ner' || mode === 'both') {
+      setNerResults(res.entities || []);
+      setNerSummary({ total: res.entity_total, unique: res.entity_unique });
+      setNerRan(true);
     }
-    showToast(j.warnings?.length ? 'Saved with a warning - see the Output panel' : 'Document analyzed and saved',
+    if (mode === 'translate' || mode === 'both') {
+      const preview: string = res.translated_preview || '';
+      setTranslationResult(preview);
+      setEngineNote((res.translation_engines || []).join(' + '));
+      setTransRan(true);
+      if (res.translated_chars > preview.length) {
+        setResultNote(
+          `Showing the first ${preview.length.toLocaleString()} of ${res.translated_chars.toLocaleString()} translated characters. ` +
+          'The full translation is saved in History - use Export to get all of it.'
+        );
+      }
+    }
+    const msg = mode === 'ner'
+      ? 'Document NER analysis completed and saved'
+      : mode === 'translate'
+      ? 'Document translation completed and saved'
+      : 'Document analyzed and saved';
+    showToast(j.warnings?.length ? 'Saved with a warning - see the Output panel' : msg,
               j.warnings?.length ? 'info' : 'success');
   };
 
-  const analyzeDocument = async () => {
+  const analyzeDocument = async (mode: 'ner' | 'translate' | 'both') => {
     if (!doc) return;
-    setLoading(true); resetResults();
+    if (mode === 'ner') {
+      setNerLoading(true);
+      setNerResults([]);
+      setNerSummary(null);
+      setNerRan(false);
+      setTranslationResult('');
+      setResultNote('');
+      setEngineNote('');
+      setTransRan(false);
+    } else if (mode === 'translate') {
+      if (!targetLang) {
+        showToast('Please select a target language', 'error');
+        return;
+      }
+      setTransLoading(true);
+      setTranslationResult('');
+      setResultNote('');
+      setEngineNote('');
+      setTransRan(false);
+      setNerResults([]);
+      setNerSummary(null);
+      setNerRan(false);
+    } else {
+      if (!targetLang) {
+        showToast('Please select a target language', 'error');
+        return;
+      }
+      setBothLoading(true);
+      setNerResults([]);
+      setNerSummary(null);
+      setNerRan(false);
+      setTranslationResult('');
+      setResultNote('');
+      setEngineNote('');
+      setTransRan(false);
+    }
     setJob({ status: 'queued', stage: 'Starting', progress: 0 });
     const ctl = { stop: false };
     pollRef.current.stop = true;          // end any earlier poll loop
@@ -327,7 +406,7 @@ export default function HomeScreen() {
     try {
       const start = await axios.post(
         `${BACKEND_URL}/api/documents/${doc.doc_id}/analyze`,
-        { source_lang: sourceLang, target_lang: targetLang }, authHeaders(),
+        { source_lang: sourceLang, target_lang: targetLang, mode }, authHeaders(),
       );
       const jobId: string = start.data.job_id;
       jobIdRef.current = jobId;
@@ -354,7 +433,13 @@ export default function HomeScreen() {
       const detail = err?.response?.data?.detail;
       showToast(typeof detail === 'string' ? detail : 'Lost connection to the server', 'error');
     } finally {
-      if (!ctl.stop) { setLoading(false); setJob(null); jobIdRef.current = ''; }
+      if (!ctl.stop) {
+        setNerLoading(false);
+        setTransLoading(false);
+        setBothLoading(false);
+        setJob(null);
+        jobIdRef.current = '';
+      }
     }
   };
 
@@ -364,69 +449,233 @@ export default function HomeScreen() {
     setJob((j) => (j ? { ...j, stage: 'Cancelling…' } : j));
   };
 
-  const handleAnalyzeAndTranslate = async () => {
-    if (doc) { await analyzeDocument(); return; }
-    if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
-    setLoading(true);
-    setNerResults([]); setTranslationResult(''); setDetectedLang(''); setSaved(false); setSavedId(null);
-    setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote('');
+  const resolveSourceLanguage = async (text: string): Promise<string> => {
+    if (sourceLang !== 'auto') {
+      return sourceLang;
+    }
+    startStep('Detecting language…');
+    let detected = 'en';
+    try {
+      const r = await axios.post(`${BACKEND_URL}/api/detect-language`, { text }, authHeaders());
+      const lang = r.data.detected_language;
+      if (lang && LANGUAGE_NAMES[lang]) {
+        detected = lang;
+      } else {
+        showToast('Could not detect the language - assuming English', 'info');
+      }
+    } catch {
+      showToast('Language detection failed - assuming English', 'info');
+    }
+    setDetectedLang(detected);
+    return detected;
+  };
 
-    let srcLang = sourceLang === 'auto' ? 'en' : sourceLang;
-    let nerEntities: any[] = [];
-    let translatedText: string | null = null;
+  const executeNer = async (text: string, lang: string): Promise<any[]> => {
+    startStep('Finding entities…');
+    const nerRes = await axios.post(`${BACKEND_URL}/api/ner`, { text, lang }, authHeaders());
+    return nerRes.data.entities || [];
+  };
+
+  const executeTranslate = async (text: string, srcLang: string, tgtLang: string): Promise<{ translatedText: string; provider: string }> => {
+    startStep('Translating…');
+    const transRes = await axios.post(`${BACKEND_URL}/api/translate`, {
+      text,
+      source_lang: srcLang,
+      target_lang: tgtLang,
+    }, authHeaders());
+    return {
+      translatedText: transRes.data.translated_text ?? '',
+      provider: transRes.data.provider || '',
+    };
+  };
+
+  const handleAnalyzeNer = async () => {
+    if (nerLoading || transLoading || bothLoading || uploading) return;
+    if (doc) { await analyzeDocument('ner'); return; }
+    if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
+
+    setTranslationResult('');
+    setTransRan(false);
+    setEngineNote('');
+
+    setNerLoading(true);
+    setNerResults([]); setNerSummary(null); setJobWarnings([]);
+    startStep('Analyzing NER…');
 
     try {
-      if (sourceLang === 'auto') {
-        startStep('Detecting language…');
-        try {
-          const r = await axios.post(`${BACKEND_URL}/api/detect-language`, { text: inputText }, authHeaders());
-          if (r.data.detected_language) {
-            srcLang = r.data.detected_language;
-          } else {
-            showToast('Could not detect the language - assuming English', 'info');
-          }
-        } catch {
-          showToast('Language detection failed - assuming English', 'info');
-        }
-      }
-      setDetectedLang(srcLang);
-
-      // NER failure must not block translation / saving
-      startStep('Finding entities…');
-      try {
-        const nerRes = await axios.post(`${BACKEND_URL}/api/ner`, { text: inputText, lang: srcLang }, authHeaders());
-        nerEntities = nerRes.data.entities;
-        setNerResults(nerEntities);
-      } catch (nerErr: any) {
-        if (nerErr?.response?.status === 401) throw nerErr;
-        showToast(nerErr?.response?.data?.detail || 'Entity recognition failed - continuing without it', 'info');
-      }
-
-      startStep('Translating…');
-      try {
-        const transRes = await axios.post(`${BACKEND_URL}/api/translate`, {
-          text: inputText, source_lang: srcLang, target_lang: targetLang,
-        }, authHeaders());
-        translatedText = transRes.data.translated_text;
-        setEngineNote(transRes.data.provider || '');
-        setTranslationResult(translatedText ?? '');
-      } catch (transErr: any) {
-        showToast(transErr?.response?.data?.detail || `Translation to "${targetLang}" not available`, 'info');
-      }
+      const srcLang = await resolveSourceLanguage(inputText);
+      const nerEntities = await executeNer(inputText, srcLang);
+      setNerResults(nerEntities);
+      setNerRan(true);
+      lastAnalyzedText.current = inputText;
 
       startStep('Saving…');
-      const saveRes = await axios.post(`${BACKEND_URL}/api/annotations`, {
-        original_text: inputText, translated_text: translatedText,
-        ner_tags: JSON.stringify(nerEntities), source_lang: srcLang, target_lang: targetLang,
-      }, authHeaders());
-      setSavedId(saveRes.data.id);
-      setSaved(true);
-      showToast(translatedText ? 'Annotation saved!' : 'Annotation saved (no translation)', 'success');
+      if (savedId !== null) {
+        await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, {
+          ner_tags: JSON.stringify(nerEntities),
+          source_lang: srcLang,
+        }, authHeaders());
+        setSaved(true);
+      } else {
+        const saveRes = await axios.post(`${BACKEND_URL}/api/annotations`, {
+          original_text: inputText,
+          translated_text: null,
+          ner_tags: JSON.stringify(nerEntities),
+          source_lang: srcLang,
+          target_lang: targetLang || 'fr',
+        }, authHeaders());
+        setSavedId(saveRes.data.id);
+        setSaved(true);
+      }
+      showToast(nerEntities.length > 0 ? `NER complete! Found ${nerEntities.length} entities` : 'NER complete (no entities found)', 'success');
     } catch (err: any) {
-      showToast(err?.response?.data?.detail || 'Error connecting to backend', 'error');
+      if (err?.response?.status === 401) return;
+      showToast(err?.response?.data?.detail || 'NER analysis failed', 'error');
     } finally {
       endSteps();
-      setLoading(false);
+      setNerLoading(false);
+    }
+  };
+
+  const handleTranslate = async () => {
+    if (nerLoading || transLoading || bothLoading || uploading) return;
+    if (doc) { await analyzeDocument('translate'); return; }
+    if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
+    if (!targetLang) { showToast('Please select a target language', 'error'); return; }
+
+    setNerResults([]);
+    setNerSummary(null);
+    setNerRan(false);
+
+    setTransLoading(true);
+    setTranslationResult(''); setResultNote(''); setEngineNote(''); setJobWarnings([]);
+    startStep('Translating…');
+
+    try {
+      const srcLang = await resolveSourceLanguage(inputText);
+      const { translatedText, provider } = await executeTranslate(inputText, srcLang, targetLang);
+      setEngineNote(provider);
+      setTranslationResult(translatedText);
+      setTransRan(true);
+      lastAnalyzedText.current = inputText;
+
+      startStep('Saving…');
+      if (savedId !== null) {
+        await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, {
+          translated_text: translatedText,
+          source_lang: srcLang,
+          target_lang: targetLang,
+        }, authHeaders());
+        setSaved(true);
+      } else {
+        const saveRes = await axios.post(`${BACKEND_URL}/api/annotations`, {
+          original_text: inputText,
+          translated_text: translatedText,
+          ner_tags: JSON.stringify([]),
+          source_lang: srcLang,
+          target_lang: targetLang,
+        }, authHeaders());
+        setSavedId(saveRes.data.id);
+        setSaved(true);
+      }
+      showToast('Translation complete!', 'success');
+    } catch (err: any) {
+      if (err?.response?.status === 401) return;
+      showToast(err?.response?.data?.detail || 'Translation failed', 'error');
+    } finally {
+      endSteps();
+      setTransLoading(false);
+    }
+  };
+
+  const handleAnalyzeAndTranslate = async () => {
+    if (nerLoading || transLoading || bothLoading || uploading) return;
+    if (doc) { await analyzeDocument('both'); return; }
+    if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
+    if (!targetLang) { showToast('Please select a target language', 'error'); return; }
+
+    setBothLoading(true);
+    setNerResults([]); setNerSummary(null); setJobWarnings([]);
+    setTranslationResult(''); setResultNote(''); setEngineNote('');
+    startStep('Analyzing & Translating…');
+
+    try {
+      const srcLang = await resolveSourceLanguage(inputText);
+
+      startStep('Analyzing & Translating…');
+
+      // Safe concurrent execution of independent NER and Machine Translation
+      const [nerOutcome, transOutcome] = await Promise.allSettled([
+        executeNer(inputText, srcLang),
+        executeTranslate(inputText, srcLang, targetLang),
+      ]);
+
+      let nerEntities: any[] = [];
+      let nerSuccess = false;
+      if (nerOutcome.status === 'fulfilled') {
+        nerEntities = nerOutcome.value;
+        setNerResults(nerEntities);
+        setNerRan(true);
+        nerSuccess = true;
+      } else {
+        console.error('NER failed during combined run', nerOutcome.reason);
+      }
+
+      let translatedText: string | null = null;
+      let transSuccess = false;
+      if (transOutcome.status === 'fulfilled') {
+        translatedText = transOutcome.value.translatedText;
+        setEngineNote(transOutcome.value.provider);
+        setTranslationResult(translatedText);
+        setTransRan(true);
+        transSuccess = true;
+      } else {
+        console.error('Translation failed during combined run', transOutcome.reason);
+      }
+
+      if (!nerSuccess && !transSuccess) {
+        showToast('Both NER and Translation failed', 'error');
+        return;
+      }
+
+      lastAnalyzedText.current = inputText;
+
+      startStep('Saving…');
+      // Save exactly ONE history record containing both results
+      if (savedId !== null) {
+        await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, {
+          original_text: inputText,
+          translated_text: translatedText,
+          ner_tags: JSON.stringify(nerEntities),
+          source_lang: srcLang,
+          target_lang: targetLang,
+        }, authHeaders());
+        setSaved(true);
+      } else {
+        const saveRes = await axios.post(`${BACKEND_URL}/api/annotations`, {
+          original_text: inputText,
+          translated_text: translatedText,
+          ner_tags: JSON.stringify(nerEntities),
+          source_lang: srcLang,
+          target_lang: targetLang,
+        }, authHeaders());
+        setSavedId(saveRes.data.id);
+        setSaved(true);
+      }
+
+      if (nerSuccess && transSuccess) {
+        showToast('Analysis & Translation complete!', 'success');
+      } else if (nerSuccess && !transSuccess) {
+        showToast('NER complete, but translation failed', 'info');
+      } else {
+        showToast('Translation complete, but NER failed', 'info');
+      }
+    } catch (err: any) {
+      if (err?.response?.status === 401) return;
+      showToast(err?.response?.data?.detail || 'Analysis & Translation failed', 'error');
+    } finally {
+      endSteps();
+      setBothLoading(false);
     }
   };
 
@@ -434,6 +683,8 @@ export default function HomeScreen() {
     if (job) cancelJob();
     removeDoc();
     setInputText(''); setUploadedFileName('');
+    lastAnalyzedText.current = null;
+    resetResults();
   };
 
   const handleExport = async (fmt: string) => {
@@ -480,7 +731,7 @@ export default function HomeScreen() {
   };
 
   const getNerColor = (eg: string) => NER_COLORS[eg] || { bg: '#fce4ec', text: '#880e4f', label: eg };
-  const hasResults = !!(translationResult || nerResults.length > 0);
+  const hasResults = !!(translationResult || nerResults.length > 0 || (nerRan && !nerLoading));
   const resolvedSrc = detectedLang || (sourceLang !== 'auto' ? sourceLang : '');
 
   return (
@@ -624,7 +875,7 @@ export default function HomeScreen() {
                 placeholder="Type or paste text, or upload a file (PDF, Word, Excel, PowerPoint, CSV, TXT…)"
                 placeholderTextColor="#b0b8c9"
                 value={inputText}
-                onChangeText={setInputText}
+                onChangeText={handleTextChange}
               />
             </>
           )}
@@ -676,15 +927,64 @@ export default function HomeScreen() {
           {/* Action Buttons */}
           <View style={styles.btnRow}>
             <TouchableOpacity
-              style={[styles.primaryBtn, (loading || uploading) && styles.btnDisabled]}
-              onPress={handleAnalyzeAndTranslate}
-              disabled={loading || uploading}
+              style={[
+                styles.actionBtn,
+                styles.nerBtn,
+                (nerLoading || transLoading || bothLoading || uploading) && styles.btnDisabled,
+              ]}
+              onPress={handleAnalyzeNer}
+              disabled={nerLoading || transLoading || bothLoading || uploading}
             >
-              <Text style={styles.primaryBtnText}>
-                {job ? `Processing ${Math.round(job.progress * 100)}%` : loading ? (stepLabel || 'Analyzing...') : 'Analyze & Translate'}
+              <Text style={styles.actionBtnText}>
+                {job && job.stage.toLowerCase().includes('finding') && nerLoading
+                  ? `Finding NER ${Math.round(job.progress * 100)}%`
+                  : nerLoading
+                  ? (stepLabel || 'Analyzing…')
+                  : 'Analyze NER'}
               </Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.ghostBtn} onPress={handleClear} disabled={uploading}>
+
+            <TouchableOpacity
+              style={[
+                styles.actionBtn,
+                styles.translateBtn,
+                (nerLoading || transLoading || bothLoading || uploading) && styles.btnDisabled,
+              ]}
+              onPress={handleTranslate}
+              disabled={nerLoading || transLoading || bothLoading || uploading}
+            >
+              <Text style={styles.actionBtnText}>
+                {job && job.stage.toLowerCase().includes('translating') && transLoading
+                  ? `Translating ${Math.round(job.progress * 100)}%`
+                  : transLoading
+                  ? (stepLabel || 'Translating…')
+                  : 'Translate'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.actionBtn,
+                styles.bothBtn,
+                (nerLoading || transLoading || bothLoading || uploading) && styles.btnDisabled,
+              ]}
+              onPress={handleAnalyzeAndTranslate}
+              disabled={nerLoading || transLoading || bothLoading || uploading}
+            >
+              <Text style={styles.actionBtnText}>
+                {job && bothLoading
+                  ? `Processing ${Math.round(job.progress * 100)}%`
+                  : bothLoading
+                  ? (stepLabel || 'Analyzing & Translating…')
+                  : 'Analyze & Translate'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.ghostBtn}
+              onPress={handleClear}
+              disabled={nerLoading || transLoading || bothLoading || uploading}
+            >
               <Text style={styles.ghostBtnText}>Clear</Text>
             </TouchableOpacity>
           </View>
@@ -710,7 +1010,7 @@ export default function HomeScreen() {
           ) : loading ? (
             <>
               <ActivityIndicator size="large" color="#7c3aed" style={{ marginTop: 14 }} />
-              <Text style={styles.docHint}>Offline translation models download on first use and can take a few minutes.</Text>
+              <Text style={styles.docHint}>Offline models download on first use and can take a few minutes.</Text>
             </>
           ) : null}
         </View>
@@ -744,8 +1044,12 @@ export default function HomeScreen() {
           {resolvedSrc ? (
             <View style={styles.outputLangRow}>
               <Text style={styles.outputLangText}>{LANG_NAME[resolvedSrc] || resolvedSrc.toUpperCase()}</Text>
-              <Text style={styles.outputLangArrow}>{'→'}</Text>
-              <Text style={[styles.outputLangText, styles.outputLangTarget]}>{LANG_NAME[targetLang] || targetLang}</Text>
+              {translationResult ? (
+                <>
+                  <Text style={styles.outputLangArrow}>{'→'}</Text>
+                  <Text style={[styles.outputLangText, styles.outputLangTarget]}>{LANG_NAME[targetLang] || targetLang}</Text>
+                </>
+              ) : null}
             </View>
           ) : null}
 
@@ -762,7 +1066,7 @@ export default function HomeScreen() {
                 <Text style={styles.emptyOutputIconText}>O</Text>
               </View>
               <Text style={styles.emptyOutputTitle}>No output yet</Text>
-              <Text style={styles.emptyOutputSub}>Enter text or upload a document on the left and click Analyze & Translate</Text>
+              <Text style={styles.emptyOutputSub}>Enter text or upload a document on the left and click Analyze NER, Translate, or Analyze & Translate</Text>
             </View>
           ) : null}
 
@@ -823,9 +1127,10 @@ export default function HomeScreen() {
                   );
                 })}
               </View>
+              {saved && !translationResult ? <Text style={styles.savedBadge}>Saved to database</Text> : null}
             </View>
           ) : (
-            !loading && translationResult ? (
+            !nerLoading && nerRan ? (
               <Text style={styles.noEntities}>No named entities detected.</Text>
             ) : null
           )}
@@ -1060,6 +1365,37 @@ const styles = StyleSheet.create({
   btnRow: {
     flexDirection: 'row',
     marginTop: 16,
+  },
+  actionBtn: {
+    flex: 1,
+    borderRadius: 12,
+    paddingVertical: 13,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    marginRight: 6,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    elevation: 3,
+  },
+  nerBtn: {
+    backgroundColor: '#2563eb',
+    shadowColor: '#2563eb',
+  },
+  translateBtn: {
+    backgroundColor: '#7c3aed',
+    shadowColor: '#7c3aed',
+  },
+  bothBtn: {
+    backgroundColor: '#4f46e5',
+    shadowColor: '#4f46e5',
+  },
+  actionBtnText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+    textAlign: 'center',
   },
   primaryBtn: {
     flex: 1,

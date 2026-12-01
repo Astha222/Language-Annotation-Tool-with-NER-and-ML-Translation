@@ -33,7 +33,11 @@ export default function LoginScreen({ onSwitchToRegister }: LoginScreenProps) {
       
       await login(token, userRes.data);
     } catch (err: any) {
-      setError(err.response?.data?.detail || 'Login failed. Please try again.');
+      if (!err.response) {
+        setError(`Cannot reach server at ${BACKEND_URL}. Please check that the backend is running.`);
+      } else {
+        setError(err.response?.data?.detail || 'Login failed. Please try again.');
+      }
     } finally {
       setLoading(false);
     }
