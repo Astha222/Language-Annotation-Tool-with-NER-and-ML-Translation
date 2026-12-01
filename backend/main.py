@@ -243,58 +243,91 @@ def _add_missing_columns():
     except Exception as e:
         logger.warning(f"Migration check: {e}")
 
-def seed_admin_from_env():
-    """Create the configured admin account (ADMIN_USERNAME / ADMIN_PASSWORD), or promote an existing account with that name.
+def _admin_username() -> str:
+    """The one admin's username from ADMIN_USERNAME, in lower case. Read on every call, so it is never out of step with the setting."""
+    return os.getenv("ADMIN_USERNAME", "").strip().lower()
 
-    Registration is open, so anyone may have taken the name first: an existing account is promoted only if ADMIN_PASSWORD is its password.
-    An account that is already an admin is left as it is (its password may have been changed in the admin panel), only re-enabled.
+
+def _admin_email() -> str:
+    name = _admin_username()
+    return os.getenv("ADMIN_EMAIL", "").strip().lower() or (f"{name}@annotationtool.local" if name else "")
+
+
+def _is_admin(user: UserDB) -> bool:
+    """There is one admin: the account named by ADMIN_USERNAME that startup also gave the admin role.
+
+    The name alone is not enough (someone may have registered it first) and neither is the role (an older version, or a manual database
+    change, may have given it to others). Without ADMIN_USERNAME nobody is admin."""
+    name = _admin_username()
+    return bool(name) and user.role == "admin" and user.username.lower() == name
+
+
+def _reserved_for_admin(username: str, email: str) -> bool:
+    """The admin's name and email cannot be taken by anyone else, even while the admin account does not exist yet."""
+    name = _admin_username()
+    return bool(name) and (username.lower() == name or email.lower() == _admin_email())
+
+
+ONE_ADMIN_MESSAGE = "There is only one admin account. It is set on the server (ADMIN_USERNAME) and cannot be given to another account here."
+
+
+def seed_admin_from_env():
+    """Make the account named by ADMIN_USERNAME the one and only admin (runs at startup).
+
+    * No such account: it is created with ADMIN_PASSWORD (and ADMIN_EMAIL).
+    * A normal account has the name: it is promoted only if ADMIN_PASSWORD is its password, because registration is open and anyone may have
+      taken the name first.
+    * It is already the admin: it is kept and re-enabled. Its password is not changed (it may have been changed in the admin panel).
+    Only when the admin is in place does every other admin become a normal user (their account and data stay). If the admin is refused, for
+    example because of a typo in the setting, no stored role changes, so correcting the setting is enough.
     """
     username = os.getenv("ADMIN_USERNAME", "").strip()
     password = os.getenv("ADMIN_PASSWORD", "")
-    email    = os.getenv("ADMIN_EMAIL", "").strip().lower() or (f"{username}@annotationtool.local" if username else "")
-    if not username or not password:
-        return
-    if len(password) < 8 or len(password.encode("utf-8")) > 72:
-        logger.warning("ADMIN_PASSWORD must be 8-72 bytes; skipping admin seed.")
+    if not username:
+        logger.info("ADMIN_USERNAME is not set: nobody can use the admin panel.")
         return
     db = SessionLocal()
     try:
-        existing = db.query(UserDB).filter(func.lower(UserDB.username) == username.lower()).first()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        if existing:
-            if existing.role != "admin" and not verify_password(password, existing.hashed_password):
-                logger.error(
-                    f"ADMIN_USERNAME '{username}' already belongs to an account whose password is not ADMIN_PASSWORD, so it was NOT made admin. "
-                    "Choose another ADMIN_USERNAME, or set ADMIN_PASSWORD to that account's password if it is yours."
-                )
+        matches = db.query(UserDB).filter(func.lower(UserDB.username) == username.lower()).order_by(UserDB.id).all()
+        admin = next((u for u in matches if u.username == username), matches[0] if matches else None)   # the exact spelling wins
+        if admin is None or admin.role != "admin":
+            if len(password) < 8 or len(password.encode("utf-8")) > 72:
+                logger.error("The admin account was not set up: ADMIN_PASSWORD must be 8-72 bytes.")
                 return
-            changed = False
-            if existing.role != "admin":
-                existing.role = "admin"
-                changed = True
-            if not existing.is_active:
-                existing.is_active = True
-                changed = True
-            if changed:
-                db.commit()
-                logger.info(f"Promoted existing user '{existing.username}' to admin.")
-        else:
-            admin_user = UserDB(
-                username=username,
-                email=email,
-                hashed_password=get_password_hash(password),
-                role="admin",
-                is_active=True,
-                is_rented=False,
-                rent_status="none",
-                created_at=now_iso,
-            )
-            db.add(admin_user)
-            db.commit()
-            logger.info(f"Seeded admin user '{username}' from environment.")
+            if admin is not None:
+                if not verify_password(password, admin.hashed_password):
+                    logger.error(
+                        f"ADMIN_USERNAME '{username}' already belongs to an account whose password is not ADMIN_PASSWORD, so it was NOT made admin. "
+                        "Choose another ADMIN_USERNAME, or set ADMIN_PASSWORD to that account's password if it is yours."
+                    )
+                    return
+                admin.role = "admin"
+                logger.info(f"Promoted existing user '{admin.username}' to admin.")
+            else:
+                if db.query(UserDB).filter(func.lower(UserDB.email) == _admin_email()).first():
+                    logger.error("The admin account was not created: another account already uses ADMIN_EMAIL. Set a different ADMIN_EMAIL.")
+                    return
+                admin = UserDB(
+                    username=username,
+                    email=_admin_email(),
+                    hashed_password=get_password_hash(password),
+                    role="admin",
+                    is_active=True,
+                    is_rented=False,
+                    rent_status="none",
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
+                db.add(admin)
+                logger.info(f"Created admin user '{username}' from the settings.")
+        admin.is_active = True
+        db.flush()                                  # a new account gets its id here
+        for other in db.query(UserDB).filter(UserDB.role == "admin", UserDB.id != admin.id).all():
+            other.role = "user"
+            logger.warning(f"'{other.username}' is no longer an admin: the only admin is ADMIN_USERNAME ('{admin.username}').")
+        db.commit()
     except Exception as e:
         db.rollback()
-        logger.warning(f"Admin seed failed: {e}")
+        logger.error(f"Admin setup failed ({type(e).__name__}); no role was changed.")     # not the full text: a database error can contain the password hash
     finally:
         db.close()
 
@@ -523,7 +556,7 @@ def _user_to_out(user: UserDB) -> dict:
         "id": user.id,
         "username": user.username,
         "email": user.email,
-        "role": user.role or "user",
+        "role": "admin" if _is_admin(user) else "user",
         "is_active": bool(user.is_active if user.is_active is not None else True),
         "is_rented": bool(user.is_rented),
         "rent_status": user.rent_status or "none",
@@ -542,7 +575,7 @@ def _user_to_out(user: UserDB) -> dict:
 
 
 def _check_rental_quota(user: UserDB, chars: int = 0, need_analysis: bool = False):
-    if not user.is_rented or (user.role or "user") == "admin":
+    if not user.is_rented or _is_admin(user):
         return
     if user.rent_max_analyses and user.rent_max_analyses > 0 and need_analysis:
         used = int(user.rent_used_analyses or 0)
@@ -561,7 +594,7 @@ def _check_rental_quota(user: UserDB, chars: int = 0, need_analysis: bool = Fals
 
 
 def _consume_rental_quota(user: UserDB, db: Session, chars: int = 0, analyses: int = 0):
-    if not user.is_rented or (user.role or "user") == "admin":
+    if not user.is_rented or _is_admin(user):
         return
     if analyses:
         user.rent_used_analyses = int(user.rent_used_analyses or 0) + analyses
@@ -591,7 +624,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise exc
     if user.is_active is False:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been disabled by an administrator.")
-    if user.is_rented and (user.role or "user") != "admin":
+    if user.is_rented and not _is_admin(user):
         if _sync_user_rental_expiry(user, db) or user.rent_status in ("expired", "suspended"):
             msg = "Your rented ID has expired. Please contact the administrator to renew." if user.rent_status == "expired" else "Your rented ID is currently suspended."
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
@@ -599,7 +632,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
 
 
 def require_admin(current_user: UserDB = Depends(get_current_user)) -> UserDB:
-    if (current_user.role or "user") != "admin":
+    if not _is_admin(current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
     return current_user
 
@@ -1400,7 +1433,7 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
     existing = db.query(UserDB).filter(
         (func.lower(UserDB.username) == username.lower()) | (func.lower(UserDB.email) == email)
     ).first()
-    if existing:
+    if existing or _reserved_for_admin(username, email):       # same message, so it does not reveal who the admin is
         raise HTTPException(status_code=400, detail="Username or email already registered")
     new_user = UserDB(
         username        = username,
@@ -1435,7 +1468,7 @@ def login_user(user: UserLogin, db: Session = Depends(get_db)):
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Your account has been disabled by an administrator.",
         )
-    if db_user.is_rented and (db_user.role or "user") != "admin":
+    if db_user.is_rented and not _is_admin(db_user):
         if _sync_user_rental_expiry(db_user, db) or db_user.rent_status in ("expired", "suspended"):
             msg = "Your rented ID has expired. Please contact the administrator to renew." if db_user.rent_status == "expired" else "Your rented ID is currently suspended."
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
@@ -2497,7 +2530,7 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
     total_users = len(users)
     active_users = sum(1 for u in users if u.is_active is not False)
     disabled_users = total_users - active_users
-    admin_users = sum(1 for u in users if (u.role or "user") == "admin")
+    admin_users = sum(1 for u in users if _is_admin(u))
     rented_users = [u for u in users if u.is_rented]
     rented_active = sum(1 for u in rented_users if u.rent_status == "active")
     rented_expired = sum(1 for u in rented_users if u.rent_status == "expired")
@@ -2584,15 +2617,17 @@ def admin_create_user(
     email = (body.email or f"{username.lower()}@rented.local").strip().lower()
     if len(email) > 254 or not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address")
-    if body.role not in ("user", "admin"):
-        raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
+    if body.role == "admin":
+        raise HTTPException(status_code=400, detail=ONE_ADMIN_MESSAGE)
+    if body.role != "user":
+        raise HTTPException(status_code=400, detail="Role must be 'user'")
     raw_password = body.password if (body.password and body.password.strip()) else secrets.token_urlsafe(9)
     if len(raw_password) < 8 or len(raw_password.encode("utf-8")) > 72:
         raise HTTPException(status_code=400, detail="Password must be 8-72 bytes")
     existing = db.query(UserDB).filter(
         (func.lower(UserDB.username) == username.lower()) | (func.lower(UserDB.email) == email)
     ).first()
-    if existing:
+    if existing or _reserved_for_admin(username, email):
         raise HTTPException(status_code=400, detail="Username or email already exists")
 
     now = datetime.now(timezone.utc)
@@ -2606,7 +2641,7 @@ def admin_create_user(
         username=username,
         email=email,
         hashed_password=get_password_hash(raw_password),
-        role=body.role,
+        role="user",
         is_active=True,
         is_rented=bool(body.is_rented),
         rent_status="active" if body.is_rented else "none",
@@ -2651,6 +2686,8 @@ def admin_update_user(
             raise HTTPException(status_code=400, detail="You cannot disable your own admin account.")
         if body.role is not None and body.role != "admin":
             raise HTTPException(status_code=400, detail="You cannot remove your own admin role.")
+    elif body.role == "admin":
+        raise HTTPException(status_code=400, detail=ONE_ADMIN_MESSAGE)
     if body.is_active is not None:
         target.is_active = body.is_active
     if body.role is not None:
@@ -2713,7 +2750,7 @@ def admin_grant_or_renew_rent(
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    if (target.role or "user") == "admin":
+    if _is_admin(target):
         raise HTTPException(status_code=400, detail="Admin accounts do not use ID rentals.")
 
     now = datetime.now(timezone.utc)

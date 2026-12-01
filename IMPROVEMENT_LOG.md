@@ -767,3 +767,12 @@ Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages fi
 - **Project report v1.8:** covers 25 Nov to 1 Dec. Statements that had become outdated were replaced (the default models, the review screen, the number of tests, and others). Decisions D11 (CoNLL-2003 licence, open), D12 (rental rules, open) and D13 (hosting, decided, backend not hosted) were added. The corrections register now includes the incomplete nukta fix of 23 Nov and the outdated Chinese and Arabic scores.
 - **Plain-language guide v1.5:** chapter 6, section 9 corrected; sections 12-15 added.
 - **Not confirmed in the records:** that the B-noFIN weights have been uploaded. The report says so.
+
+### 2026-12-01 23:01 - Exactly one admin, named by ADMIN_USERNAME
+- **Before:** `ADMIN_USERNAME` only created or promoted an account at startup. An admin could create more admins (`POST /api/admin/users`) or promote anyone (`PATCH /api/admin/users/{id}`), and the stored role alone gave admin rights.
+- **Now:** every admin check needs both the stored role and the `ADMIN_USERNAME` name (case ignored; read on every request). With an empty setting nobody is admin. The API refuses to create or promote another admin, and the role buttons are gone from the admin screen. The role sent to the frontend follows the same rule.
+- **Startup:** once the configured admin is in place, all other admins become normal users (their accounts and data stay). If the admin is refused or cannot be created, no stored role changes, so correcting a wrong setting is enough to restore the earlier admin. If old data has names that differ only in case, the exact spelling wins.
+- **Reserved:** nobody else can register, or be given at account creation, the admin's username or email, even before the admin exists. The message is the usual "already registered", so registration does not say that the name belongs to the admin.
+- **Also fixed:** a failed admin setup logged the whole database error, which can contain the password hash. Now only the error type is logged, and an email that is already in use gets its own message.
+- **Limit:** an account that has the `ADMIN_USERNAME` name and already has the admin role is trusted without a password check, because its password may have been changed in the panel. If the version before PR #15 promoted the wrong person, that account must be checked by hand. A new database does not have this problem.
+- **Tests:** 19 new ones (`backend/tests/test_single_admin.py`). On c8df812, 15 of them fail; the other 4 cover rules that already worked.
