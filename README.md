@@ -78,6 +78,7 @@ Everything is set in `backend/.env`; [`backend/.env.example`](backend/.env.examp
 |---|---|
 | `POSTGRES_URL`, `MONGO_URL` | Databases |
 | `JWT_SECRET` | Login token secret - generate one: `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL` | Admin account, created at startup when the username and a password of 8-72 bytes are set (the email is optional). If the username is already registered, that account becomes admin only when `ADMIN_PASSWORD` is its password; otherwise the server logs an error and changes nothing. An existing admin's password is never changed by these settings |
 | `TRANSLATION_PROVIDERS` | Which translators to use, in order (default `azure,local`) |
 | `AZURE_TRANSLATOR_KEY`, `AZURE_TRANSLATOR_REGION` | Optional Azure AI Translator |
 | `LOCAL_MT_BEAMS` | Offline translation quality/speed (1 = fastest, 4 = best) |
