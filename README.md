@@ -102,8 +102,15 @@ Every account has only the access the administrator gives it (least privilege). 
   cannot pass the limit, and it is given back if the work fails or is cancelled. Each analysis can be saved once as a new entry.
 * **Expired** IDs can log in, see their status and ask for a renewal. **Suspended** and **revoked** IDs only see their status. A revoked ID opens again only with a new rental.
   When the admin takes access away, that account's running document jobs stop.
-* **Activity log** (table `activity_logs`): who did what and when, with languages and sizes. It never stores text, results or file names. There is no page for it yet, and old rows are not deleted automatically.
+* **Activity log** (table `activity_logs`): who did what and when, with languages and sizes. It never stores text, results or file names.
+  User activity is deleted after 180 days and admin actions after one year (at startup and once a day). The last login is kept with the account.
   Registration and *My Access* tell users what the admin can see. The admin's list of saved work shows previews of up to 200 characters.
+  **Opening the full text** is read-only and logged first: if the log entry cannot be saved, the text is not shown.
+* **User details** (Admin Panel > click a username): status, last login, groups, usage and activity for chosen dates (whole days in Indian time), and saved work.
+* **Account control:** *Force logout* ends all logins of an account (the user can log in again). *Disable* stops logins, keeps all data, and can have a reason that only
+  the admin sees. *Delete* removes the account and its saved work for ever, and the server asks for the exact username (`confirm_username`).
+* **Groups** (Admin Panel > Groups) are lists of users for sending things to them in a later version. A user can be in several groups. **A group gives no permission**,
+  users cannot see groups, the admin cannot be a member, and deleting a group keeps its members and their data.
 * **Export** is a feature that can be switched off, not copy protection: people can still copy what they are allowed to see.
 
 ## Changing or adding an NER model

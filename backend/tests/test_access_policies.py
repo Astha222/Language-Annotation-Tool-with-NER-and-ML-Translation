@@ -155,7 +155,7 @@ def test_a_waiting_account_is_refused_by_every_route_except_its_own_status(clien
         if (method, path) in PUBLIC | OWN_STATUS:
             continue
         url = path.replace("{doc_id}", "0" * 32).replace("{job_id}", "0" * 32)
-        for part in ("{annotation_id}", "{user_id}", "{req_id}"):
+        for part in ("{annotation_id}", "{user_id}", "{req_id}", "{group_id}"):
             url = url.replace(part, "1")
         assert "{" not in url, f"unknown path parameter in {path}"
         assert client.request(method, url).status_code == 401, f"{method} {path} without a login"
@@ -372,6 +372,8 @@ def test_a_failed_translation_inside_a_document_is_given_back(client, main_modul
     account = rented()
     job = wait_for(client, account.headers, _analyze(client, account.headers, "both").json()["job_id"])
     assert job["status"] == "done" and job["result"]["translated_chars"] == 0 and account.me["rent_used_analyses"] == 1
+    logged = [(r["action"], r["ok"], r["target_lang"]) for r in _log(main_module, username=account.name) if r["action"] in ("document.ner", "document.both")]
+    assert logged == [("document.ner", True, None)]                     # the log does not claim a translation
 
 
 def test_a_failed_document_is_given_back(client, main_module, monkeypatch, providers, rented):
@@ -441,7 +443,7 @@ def test_a_running_job_stops_when_the_admin_takes_access_away(client, main_modul
          "revoke": lambda: client.patch(url + "/rent", json={"action": "revoke"}, headers=admin.headers),
          "suspend": lambda: client.patch(url + "/rent", json={"rent_status": "suspended"}, headers=admin.headers),
          "disable": lambda: client.patch(url, json={"is_active": False}, headers=admin.headers),
-         "delete": lambda: client.delete(url, headers=admin.headers)}[how]()
+         "delete": lambda: client.delete(url, params={"confirm_username": account.name}, headers=admin.headers)}[how]()
     assert r.status_code == 200, r.text
     release.set()
     deadline = time.time() + 10
@@ -604,7 +606,7 @@ def test_admin_changes_name_the_admin_but_not_the_new_values(client, main_module
 
 def test_a_deleted_accounts_log_stays_but_never_belongs_to_a_later_account(client, main_module, admin, new_account):
     account = new_account()
-    assert client.delete(f"/api/admin/users/{account.id}", headers=admin.headers).status_code == 200
+    assert client.delete(f"/api/admin/users/{account.id}", params={"confirm_username": account.name}, headers=admin.headers).status_code == 200
     assert _log(main_module, user_id=account.id) == []
     assert [r["action"] for r in _log(main_module, username=account.name)] == ["register", "login", "admin.delete_user"]
 

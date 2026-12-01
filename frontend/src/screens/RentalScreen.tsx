@@ -127,9 +127,9 @@ export default function RentalScreen() {
       {/* Current ID & Rental Summary Card */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
-          <View>
+          <View style={{ flexShrink: 1 }}>
             <Text style={styles.cardTitle}>My Account & ID Rent Status</Text>
-            <Text style={styles.usernameTitle}>@{user?.username}</Text>
+            <Text style={styles.usernameTitle} numberOfLines={1}>@{user?.username}</Text>
           </View>
           <View style={[
             styles.statusPill,

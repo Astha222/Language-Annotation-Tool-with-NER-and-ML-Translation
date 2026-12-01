@@ -90,7 +90,7 @@ def main():
     try:
         run_checks(args, B, c, log, user, user_url, admin)
     finally:
-        gone = requests.delete(user_url, headers=admin, timeout=60)
+        gone = requests.delete(user_url, params={"confirm_username": user}, headers=admin, timeout=60)
         c.add("delete the test user and its data", gone.ok, str(gone.status_code))
 
     ok = sum(1 for _, k, _ in c.rows if k)

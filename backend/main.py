@@ -10,7 +10,7 @@ from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 from dotenv import load_dotenv
 from typing import List, Optional
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as day_time, timedelta, timezone
 import os, re, json, hashlib, hmac, logging, unicodedata, secrets, shutil, threading, time, uuid, tempfile, asyncio, requests as http_requests
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -131,6 +131,9 @@ class UserDB(Base):
     rent_used_saves     = Column(Integer, default=0)                           # results saved by hand; never more than the analyses used
     access_policy       = Column(String(30), default=access_policy.NO_ACCESS)  # see access_policy.py; empty or unknown = no access
     access_extras       = Column(Text, default="[]")                           # JSON list of extra permissions
+    session_version     = Column(Integer, default=0)            # part of every login; "log out everywhere" increases it
+    last_login_at       = Column(String(50), nullable=True)     # kept here because old activity rows are deleted
+    disabled_reason     = Column(String(300), nullable=True)    # the admin's own note; the user never sees it
     created_at          = Column(String(50), nullable=True)
     annotations         = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
 
@@ -181,6 +184,21 @@ class ActivityLogDB(Base):
     ref_id      = Column(String(40), nullable=True)             # annotation or job id
     details     = Column(String(300), nullable=True)            # admin actions only, e.g. the old and the new policy
     created_at  = Column(String(40), nullable=False, index=True)    # UTC, always the same format, so it sorts as text
+
+class UserGroupDB(Base):
+    """A named list of users, used only to choose recipients. A group gives NO permission: access_policy.py does not know about groups."""
+    __tablename__ = "user_groups"
+    id          = Column(Integer, primary_key=True, index=True)
+    name        = Column(String(60), nullable=False)
+    name_key    = Column(String(120), unique=True, nullable=False)      # the name in lower case, so "Team A" and "team a" cannot both exist
+    description = Column(String(300), nullable=True)
+    created_at  = Column(String(50), nullable=False)
+
+class GroupMemberDB(Base):
+    __tablename__ = "group_members"
+    group_id = Column(Integer, ForeignKey("user_groups.id"), primary_key=True)
+    user_id  = Column(Integer, ForeignKey("users.id"), primary_key=True, index=True)
+    added_at = Column(String(50), nullable=False)
 
 class AnnotationDB(Base):
     __tablename__ = "annotations"
@@ -249,6 +267,9 @@ _USER_COLUMN_MIGRATIONS = [
     ("rent_used_chars",    "INTEGER DEFAULT 0"),
     ("rent_used_saves",    "INTEGER DEFAULT 0"),
     ("access_extras",      "TEXT"),
+    ("session_version",    "INTEGER DEFAULT 0"),
+    ("last_login_at",      "VARCHAR(50)"),
+    ("disabled_reason",    "VARCHAR(300)"),
     ("created_at",         "VARCHAR(50)"),
 ]
 
@@ -362,7 +383,9 @@ def seed_admin_from_env():
                 db.add(admin)
                 logger.info(f"Created admin user '{username}' from the settings.")
         admin.is_active = True
+        admin.disabled_reason = None
         db.flush()                                  # a new account gets its id here
+        db.query(GroupMemberDB).filter(GroupMemberDB.user_id == admin.id).delete(synchronize_session=False)     # groups are for users only
         for other in db.query(UserDB).filter(UserDB.role == "admin", UserDB.id != admin.id).all():
             other.role = "user"
             logger.warning(f"'{other.username}' is no longer an admin: the only admin is ADMIN_USERNAME ('{admin.username}').")
@@ -480,7 +503,9 @@ async def lifespan(_app):
     configure_threads()
     await asyncio.to_thread(preload_models)         # requests are accepted only after this returns
     await asyncio.to_thread(recover_jobs)           # restart document jobs interrupted by the last shutdown (M6)
+    cleaner = asyncio.create_task(_purge_activity_log_daily())
     yield
+    cleaner.cancel()
 
 app = FastAPI(title="Language Annotation Tool API", lifespan=lifespan)
 
@@ -619,9 +644,10 @@ def _check_permissions(user: UserDB, *needed: str, any_of: bool = False):
 
 def _log_activity(user_id: Optional[int], username: str, action: str, ok: bool = True, actor: Optional[str] = None,
                   source_lang: Optional[str] = None, target_lang: Optional[str] = None, chars: Optional[int] = None,
-                  ref_id=None, details: Optional[str] = None):
+                  ref_id=None, details: Optional[str] = None) -> bool:
     """Add one row to the activity log. Never pass text, results or file names. Call it after the request's own commit (it uses its own
-    connection). A failure is logged by type only and never breaks the request."""
+    connection). A failure is logged by type only and never breaks the request. Returns True if the row was saved: opening a user's full
+    text depends on it."""
     db = SessionLocal()
     try:
         db.add(ActivityLogDB(
@@ -631,11 +657,44 @@ def _log_activity(user_id: Optional[int], username: str, action: str, ok: bool =
             created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         ))
         db.commit()
+        return True
     except Exception as e:
         db.rollback()
         logger.warning(f"Could not write to the activity log ({type(e).__name__})")
+        return False
     finally:
         db.close()
+
+
+USER_LOG_DAYS = 180                                 # what users did
+ADMIN_LOG_DAYS = 365                                # what the admin did ("admin." actions)
+
+def purge_activity_log() -> int:
+    """Delete activity rows that are too old (at startup and once a day). Returns how many were deleted."""
+    now = datetime.now(timezone.utc)
+    user_limit, admin_limit = ((now - timedelta(days=d)).isoformat(timespec="microseconds") for d in (USER_LOG_DAYS, ADMIN_LOG_DAYS))
+    by_admin = ActivityLogDB.action.like("admin.%")
+    db = SessionLocal()
+    try:
+        deleted = db.query(ActivityLogDB).filter(or_(
+            by_admin & (ActivityLogDB.created_at < admin_limit), ~by_admin & (ActivityLogDB.created_at < user_limit),
+        )).delete(synchronize_session=False)
+        db.commit()
+        if deleted:
+            logger.info(f"Activity log: {deleted} old row(s) deleted.")
+        return deleted
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not delete old activity rows ({type(e).__name__})")
+        return 0
+    finally:
+        db.close()
+
+
+async def _purge_activity_log_daily():
+    while True:
+        await asyncio.to_thread(purge_activity_log)
+        await asyncio.sleep(24 * 3600)
 
 
 def _rental_days_left(user: UserDB) -> Optional[float]:
@@ -795,6 +854,9 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise exc
     # A token issued for a deleted account (or before a password change) must not open the account that has this username now
     if not hmac.compare_digest(str(payload.get("acc") or "").encode("utf-8"), _account_fingerprint(user.hashed_password).encode("utf-8")):
+        raise exc
+    # "Log out everywhere" increases the account's number. Tokens from before this feature have none and count as 0, so nobody had to log in again
+    if payload.get("ver", 0) != int(user.session_version or 0):
         raise exc
     if user.is_active is False:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ACCESS_MESSAGES["disabled"])
@@ -1670,7 +1732,10 @@ def login_user(user: UserLogin, db: Session = Depends(get_db)):
     # Accounts that are waiting, expired, suspended or revoked may log in, but only to see their status (see require_permission)
     if not _is_admin(db_user):
         _sync_user_rental_expiry(db_user, db)
-    token = create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password)})
+    token = create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password),
+                                 "ver": int(db_user.session_version or 0)})
+    db_user.last_login_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    db.commit()
     _log_activity(db_user.id, db_user.username, "login")
     return {"access_token": token, "token_type": "bearer"}
 
@@ -2426,7 +2491,7 @@ def _run_document_job(job_id: str):
             job.update(kw)
         _save_job(job, force="status" in kw)        # a new status is written at once; stage/progress at most every JOB_SAVE_INTERVAL
 
-    def log_job(ok, source=None, target=None, chars=None, annotation_id=None):
+    def log_job(ok, source=None, target=None, chars=None, annotation_id=None, part=None):
         db = SessionLocal()
         try:
             owner = db.get(UserDB, job["user_id"])
@@ -2434,7 +2499,7 @@ def _run_document_job(job_id: str):
         finally:
             db.close()
         if name:                                    # a deleted account gets no new rows
-            _log_activity(job["user_id"], name, f"document.{mode}", ok=ok, source_lang=source, target_lang=target, chars=chars,
+            _log_activity(job["user_id"], name, f"document.{part or mode}", ok=ok, source_lang=source, target_lang=target, chars=chars,
                           ref_id=annotation_id if annotation_id is not None else job_id)
 
     mode = job.get("mode", "both")
@@ -2561,7 +2626,8 @@ def _run_document_job(job_id: str):
         summary = _summarize_entities(entities) if entities else []
         translation_ok = attempted > failed
         _settle_job(job, int(run_ner_flag) + int(translation_ok))
-        log_job(True, src, tgt if run_tr_flag else None, len(text), annotation_id)
+        log_job(run_ner_flag or translation_ok, src, tgt if translation_ok else None, len(text), annotation_id,
+                part="ner" if run_ner_flag and not translation_ok else mode)
         update(status="done", stage="Done", progress=1.0, warnings=warnings, result={
             "annotation_id":    annotation_id,
             "mode":             mode,
@@ -2720,6 +2786,16 @@ class AdminUserUpdate(BaseModel):
     role:         Optional[str] = None
     email:        Optional[str] = None
     new_password: Optional[str] = None
+    disabled_reason: Optional[str] = None       # only used while the account is disabled
+
+
+class GroupBody(BaseModel):
+    name:        str
+    description: Optional[str] = None
+
+
+class GroupMembersBody(BaseModel):
+    user_ids: List[int]
 
 
 class AdminRentGrant(BaseModel):
@@ -3077,6 +3153,234 @@ def admin_create_user(
     return {"user": out, "generated_password": raw_password}
 
 
+# The admin chooses days in Indian time; the log stores UTC
+IST = timezone(timedelta(hours=5, minutes=30))
+MAX_RANGE_DAYS = 366
+
+
+def _ist_range(start: str, end: str) -> tuple:
+    """(first UTC time, first UTC time after the range, first day, last day) for whole Indian days. Default: the last 30 days."""
+    try:
+        last = date.fromisoformat(end) if end else datetime.now(IST).date()
+        first = date.fromisoformat(start) if start else last - timedelta(days=29)
+        if not (2000 <= first.year and last.year <= 2100):
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="Use dates like 2026-12-31.")
+    if first > last or (last - first).days >= MAX_RANGE_DAYS:
+        raise HTTPException(status_code=400, detail=f"The first day must not be after the last day, and at most {MAX_RANGE_DAYS} days can be shown.")
+    low, high = (datetime.combine(d, day_time.min, IST).astimezone(timezone.utc).isoformat(timespec="microseconds")
+                 for d in (first, last + timedelta(days=1)))
+    return low, high, first, last
+
+
+def _activity_query(db: Session, user: UserDB, low: str, high: str):
+    """Rows about this account. For the admin also what the admin did to other accounts."""
+    about = ActivityLogDB.user_id == user.id
+    if _is_admin(user):
+        about = or_(about, ActivityLogDB.actor == user.username)
+    return db.query(ActivityLogDB).filter(about, ActivityLogDB.created_at >= low, ActivityLogDB.created_at < high)
+
+
+def _find_user(db: Session, user_id: int) -> UserDB:
+    user = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+@app.get("/api/admin/users/{user_id}")
+def admin_user_details(user_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    user = _find_user(db, user_id)
+    _sync_user_rental_expiry(user, db)
+    last_login = user.last_login_at or db.query(func.max(ActivityLogDB.created_at)).filter(
+        ActivityLogDB.user_id == user_id, ActivityLogDB.action == "login").scalar()
+    groups = (db.query(UserGroupDB).join(GroupMemberDB, GroupMemberDB.group_id == UserGroupDB.id)
+              .filter(GroupMemberDB.user_id == user_id).order_by(UserGroupDB.name_key).all())
+    return {**_admin_user_out(db, user), "last_login_at": last_login, "disabled_reason": user.disabled_reason,
+            "groups": [{"id": g.id, "name": g.name} for g in groups]}
+
+
+@app.get("/api/admin/users/{user_id}/usage")
+def admin_user_usage(user_id: int, start: str = "", end: str = "",
+                     db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    """How much the account used each feature. Only successful work counts; failures are counted separately."""
+    user = _find_user(db, user_id)
+    low, high, first, last = _ist_range(start, end)
+    rows = (_activity_query(db, user, low, high).filter(ActivityLogDB.user_id == user_id)
+            .with_entities(ActivityLogDB.action, ActivityLogDB.ok, func.count(ActivityLogDB.id), func.coalesce(func.sum(ActivityLogDB.chars), 0))
+            .group_by(ActivityLogDB.action, ActivityLogDB.ok).all())
+
+    def total(*actions):
+        picked = [r for r in rows if r[1] and r[0] in actions]
+        return {"count": int(sum(r[2] for r in picked)), "chars": int(sum(r[3] for r in picked))}
+
+    return {
+        "start": first.isoformat(), "end": last.isoformat(),
+        "ner": total("ner", "document.ner", "document.both"),
+        "translation": total("translate", "document.translate", "document.both"),
+        "uploads": total("document.upload"),
+        "saves": total("annotation.save", "document.ner", "document.translate", "document.both")["count"],     # a finished document is saved by itself
+        "exports": total("export")["count"],
+        "logins": total("login")["count"],
+        "failed": int(sum(r[2] for r in rows if not r[1])),
+    }
+
+
+@app.get("/api/admin/users/{user_id}/activity")
+def admin_user_activity(user_id: int, start: str = "", end: str = "", action: str = "", result: str = "all", page: int = 1, limit: int = 25,
+                        db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    user = _find_user(db, user_id)
+    low, high, first, last = _ist_range(start, end)
+    if result not in ("all", "ok", "failed"):
+        raise HTTPException(status_code=400, detail="result must be all, ok or failed")
+    page, limit = max(1, min(page, 1_000_000)), max(1, min(limit, 100))
+    q = _activity_query(db, user, low, high)
+    actions = sorted(r[0] for r in q.with_entities(ActivityLogDB.action).distinct())      # for the filter; not limited by the filters below
+    if action:
+        q = q.filter(ActivityLogDB.action == action)
+    if result != "all":
+        q = q.filter(ActivityLogDB.ok.is_(result == "ok"))
+    count = q.count()
+    rows = q.order_by(ActivityLogDB.created_at.desc(), ActivityLogDB.id.desc()).offset((page - 1) * limit).limit(limit).all()
+    return {
+        "start": first.isoformat(), "end": last.isoformat(), "actions": actions,
+        "total": count, "page": page, "pages": max(1, (count + limit - 1) // limit),
+        "items": [{"id": r.id, "created_at": r.created_at, "username": r.username, "actor": r.actor, "action": r.action, "ok": r.ok,
+                   "source_lang": r.source_lang, "target_lang": r.target_lang, "chars": r.chars, "ref_id": r.ref_id, "details": r.details} for r in rows],
+    }
+
+
+@app.post("/api/admin/users/{user_id}/logout")
+def admin_force_logout(user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """End every login of this account on all devices. The user can log in again; use Disable to prevent that."""
+    user, admin_name = _find_user(db, user_id), admin.username
+    username = user.username
+    db.query(UserDB).filter(UserDB.id == user_id).update(
+        {UserDB.session_version: func.coalesce(UserDB.session_version, 0) + 1}, synchronize_session=False)
+    db.commit()
+    _log_activity(user_id, username, "admin.force_logout", actor=admin_name)
+    return {"message": f"@{username} is logged out on all devices."}
+
+
+# ── groups ──────────────────────────────────────────────────────────────────
+def _find_group(db: Session, group_id: int) -> UserGroupDB:
+    group = db.query(UserGroupDB).filter(UserGroupDB.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+    return group
+
+
+def _group_out(group: UserGroupDB, members: int) -> dict:
+    return {"id": group.id, "name": group.name, "description": group.description, "created_at": group.created_at, "member_count": members}
+
+
+def _member_count(db: Session, group_id: int) -> int:
+    return db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id).count()
+
+
+def _fill_group(group: UserGroupDB, body: GroupBody):
+    name = " ".join(body.name.split())
+    if not 1 <= len(name) <= 60:
+        raise HTTPException(status_code=400, detail="The group name must have 1-60 characters.")
+    group.name, group.name_key = name, name.lower()
+    group.description = (body.description or "").strip()[:300] or None
+
+
+def _commit_group(db: Session, message: str):
+    """Commit; if something else changed the same data at the same moment, nothing is saved."""
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=message)
+
+
+@app.get("/api/admin/groups")
+def admin_list_groups(db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    counts = dict(db.query(GroupMemberDB.group_id, func.count(GroupMemberDB.user_id)).group_by(GroupMemberDB.group_id).all())
+    return {"groups": [_group_out(g, int(counts.get(g.id, 0))) for g in db.query(UserGroupDB).order_by(UserGroupDB.name_key).all()]}
+
+
+@app.post("/api/admin/groups", status_code=201)
+def admin_create_group(body: GroupBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    group = UserGroupDB(created_at=datetime.now(timezone.utc).isoformat())
+    _fill_group(group, body)
+    db.add(group)
+    _commit_group(db, "A group with this name already exists.")
+    out = _group_out(group, 0)
+    _log_activity(admin.id, admin.username, "admin.group_create", ref_id=out["id"], details=out["name"])
+    return out
+
+
+@app.get("/api/admin/groups/{group_id}")
+def admin_group_details(group_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    group = _find_group(db, group_id)
+    members = (db.query(UserDB).join(GroupMemberDB, GroupMemberDB.user_id == UserDB.id)
+               .filter(GroupMemberDB.group_id == group_id).order_by(func.lower(UserDB.username)).all())
+    return {**_group_out(group, len(members)),
+            "members": [{"id": u.id, "username": u.username, "email": u.email, "access_state": _access_state(u),
+                         "access_policy_label": access_policy.label(u.access_policy)} for u in members]}
+
+
+@app.patch("/api/admin/groups/{group_id}")
+def admin_update_group(group_id: int, body: GroupBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    group = _find_group(db, group_id)
+    old_name = group.name
+    _fill_group(group, body)
+    _commit_group(db, "A group with this name already exists.")
+    out = _group_out(group, _member_count(db, group_id))
+    _log_activity(admin.id, admin.username, "admin.group_update", ref_id=group_id,
+                  details=f"{old_name} -> {out['name']}" if old_name != out["name"] else out["name"])
+    return out
+
+
+@app.delete("/api/admin/groups/{group_id}")
+def admin_delete_group(group_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the group only: its members and their data stay."""
+    name = _find_group(db, group_id).name
+    db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id).delete(synchronize_session=False)
+    db.query(UserGroupDB).filter(UserGroupDB.id == group_id).delete(synchronize_session=False)
+    _commit_group(db, "The group was changed at the same time. Please try again.")
+    _log_activity(admin.id, admin.username, "admin.group_delete", ref_id=group_id, details=name)
+    return {"message": f"Group '{name}' deleted. Its members keep their accounts and data."}
+
+
+@app.post("/api/admin/groups/{group_id}/members")
+def admin_add_group_members(group_id: int, body: GroupMembersBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Add users. If one of them cannot be added, nobody is added."""
+    name = _find_group(db, group_id).name
+    wanted = set(body.user_ids)
+    if not 1 <= len(wanted) <= 500:
+        raise HTTPException(status_code=400, detail="Choose between 1 and 500 users.")
+    users = db.query(UserDB).filter(UserDB.id.in_(wanted)).all()
+    if len(users) != len(wanted):
+        raise HTTPException(status_code=400, detail="One of these users no longer exists. Nobody was added.")
+    if any(_is_admin(u) for u in users):
+        raise HTTPException(status_code=400, detail="The admin cannot be a member of a group. Nobody was added.")
+    present = {r[0] for r in db.query(GroupMemberDB.user_id).filter(GroupMemberDB.group_id == group_id)}
+    added = sorted((u.id, u.username) for u in users if u.id not in present)
+    now = datetime.now(timezone.utc).isoformat()
+    for uid, _ in added:
+        db.add(GroupMemberDB(group_id=group_id, user_id=uid, added_at=now))
+    _commit_group(db, "The group was changed at the same time. Please try again.")
+    admin_name = admin.username
+    for uid, username in added:
+        _log_activity(uid, username, "admin.group_add", actor=admin_name, ref_id=group_id, details=name)
+    return {"added": len(added), "member_count": _member_count(db, group_id)}
+
+
+@app.delete("/api/admin/groups/{group_id}/members/{user_id}")
+def admin_remove_group_member(group_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    name, username = _find_group(db, group_id).name, _find_user(db, user_id).username
+    removed = db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id, GroupMemberDB.user_id == user_id).delete(synchronize_session=False)
+    db.commit()
+    if not removed:
+        raise HTTPException(status_code=404, detail="This user is not in the group.")
+    _log_activity(user_id, username, "admin.group_remove", actor=admin.username, ref_id=group_id, details=name)
+    return {"removed": 1, "member_count": _member_count(db, group_id)}
+
+
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(
     user_id: int,
@@ -3097,6 +3401,10 @@ def admin_update_user(
         raise HTTPException(status_code=400, detail=ONE_ADMIN_MESSAGE)
     if body.is_active is not None:
         target.is_active = body.is_active
+    if target.is_active is not False:
+        target.disabled_reason = None
+    elif body.disabled_reason is not None:
+        target.disabled_reason = body.disabled_reason.strip()[:300] or None
     if body.role is not None:
         if body.role not in ("user", "admin"):
             raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
@@ -3126,15 +3434,20 @@ def admin_update_user(
 @app.delete("/api/admin/users/{user_id}")
 def admin_delete_user(
     user_id: int,
+    confirm_username: str = "",
     db: Session = Depends(get_db),
     admin: UserDB = Depends(require_admin),
 ):
+    """Delete an account and everything it saved. The caller must repeat the exact username. Disabling keeps the data and is the normal choice."""
     if user_id == admin.id:
         raise HTTPException(status_code=400, detail="You cannot delete your own admin account.")
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
+    if confirm_username != target.username:
+        raise HTTPException(status_code=400, detail="Type the exact username to delete this account. Nothing was deleted.")
     ann_ids = [r[0] for r in db.query(AnnotationDB.id).filter(AnnotationDB.user_id == user_id).all()]
+    db.query(GroupMemberDB).filter(GroupMemberDB.user_id == user_id).delete()
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()
@@ -3182,6 +3495,7 @@ def admin_grant_or_renew_rent(
 
     target.is_rented = True
     target.is_active = True
+    target.disabled_reason = None
     target.rent_status = "active"
     target.rent_expires_at = new_exp
     if body.plan_name is not None:
@@ -3335,6 +3649,7 @@ def admin_decide_rental_request(
         new_exp = (base_dt + timedelta(days=days)).isoformat()
         target.is_rented = True
         target.is_active = True
+        target.disabled_reason = None
         target.rent_status = "active"
         target.rent_expires_at = new_exp
         target.rent_plan_name = (body.plan_name or req_row.plan_name or f"{days} Days").strip()[:60]
@@ -3389,21 +3704,23 @@ def admin_list_annotations(
     review_status: str = "all",
     user_id: Optional[int] = None,
     limit: int = 50,
+    page: int = 1,
     db: Session = Depends(get_db),
     _admin: UserDB = Depends(require_admin),
 ):
-    limit = max(1, min(limit, 200))
+    limit, page = max(1, min(limit, 200)), max(1, min(page, 1_000_000))
     q = db.query(AnnotationDB)
     if review_status in ("pending", "approved", "rejected"):
         q = q.filter(AnnotationDB.review_status == review_status)
     if user_id is not None:
         q = q.filter(AnnotationDB.user_id == user_id)
-    rows = q.order_by(AnnotationDB.id.desc()).limit(limit).all()
+    count = q.count()
+    rows = q.order_by(AnnotationDB.id.desc()).offset((page - 1) * limit).limit(limit).all()
     uids = list({r.user_id for r in rows if r.user_id is not None})
     users = {u.id: u.username for u in db.query(UserDB).filter(UserDB.id.in_(uids)).all()} if uids else {}
     items = []
     for r in rows:
-        # A short preview only. Opening a user's full text will be a separate, logged action.
+        # A short preview only. Opening the full text is a separate, logged action (admin_open_annotation).
         items.append({
             "id": r.id, "username": users.get(r.user_id, "unknown"),
             "original_text": (r.original_text or "")[:ADMIN_PREVIEW_CHARS],
@@ -3411,4 +3728,23 @@ def admin_list_annotations(
             "source_lang": r.source_lang or "en", "target_lang": r.target_lang or "fr",
             "review_status": r.review_status or "pending",
         })
-    return {"items": items}
+    return {"items": items, "total": count, "page": page, "pages": max(1, (count + limit - 1) // limit)}
+
+
+@app.get("/api/admin/annotations/{annotation_id}")
+def admin_open_annotation(annotation_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """A user's full saved text, read-only. The log row comes first: if it cannot be saved, the text is not shown."""
+    row = db.query(AnnotationDB).filter(AnnotationDB.id == annotation_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Annotation not found")
+    owner = db.query(UserDB).filter(UserDB.id == row.user_id).first() if row.user_id is not None else None
+    try:
+        mongo_doc = ner_collection.find_one({"annotation_id": annotation_id})
+    except PyMongoError as e:
+        logger.error(f"MongoDB read failed ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="NER store unavailable.")
+    username = owner.username if owner else "unknown"
+    out = {**_build_response(row, mongo_doc).model_dump(), "username": username}
+    if not _log_activity(owner.id if owner else None, username, "admin.view_annotation", actor=admin.username, ref_id=annotation_id):
+        raise HTTPException(status_code=503, detail="Opening this text could not be recorded, so it is not shown. Please try again.")
+    return out
