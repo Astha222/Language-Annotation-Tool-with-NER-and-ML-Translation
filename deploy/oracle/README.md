@@ -62,6 +62,7 @@ if a tracked file was edited on the server or `main` is not ahead of the server'
 ```bash
 cd ~/annotation-tool/deploy/oracle
 bash autodeploy.sh --dry-run                     # what it would do now; changes nothing
+bash autodeploy.sh --check                       # only the health check (are all preloaded models ready?)
 sudo cp autodeploy.service autodeploy.timer /etc/systemd/system/   # edit User= and the paths first if yours differ
 sudo systemctl daemon-reload && sudo systemctl enable --now autodeploy.timer
 systemctl list-timers autodeploy.timer           # next run

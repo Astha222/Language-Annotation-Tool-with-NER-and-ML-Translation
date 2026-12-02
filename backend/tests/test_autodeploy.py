@@ -39,6 +39,18 @@ def test_backup_comes_before_the_update_and_a_failure_rolls_back():
     assert b"\r" not in SCRIPT.read_bytes()
 
 
+def test_checks_and_backups_go_through_compose_because_the_backend_port_is_not_published():
+    """The first real run on the server (2 Dec) waited for 127.0.0.1:8000 on the host, which never answers: in this compose file the backend
+    is only exposed to Caddy. The check would have failed after 10 minutes and rolled back a good deploy. Container names depend on the
+    compose project name, so they are not written into the script either."""
+    services = yaml.safe_load((SCRIPT.parent / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    assert "ports" not in services["backend"]
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "docker compose exec -T backend" in text and "curl -fsS http://127.0.0.1:8000" not in text
+    assert "docker compose exec -T postgres pg_dump" in text and "docker compose exec -T mongo mongodump" in text
+    assert "oracle-" not in text and "docker exec " not in text
+
+
 def test_the_systemd_units_run_this_script():
     service = (SCRIPT.parent / "autodeploy.service").read_text(encoding="utf-8")
     timer = (SCRIPT.parent / "autodeploy.timer").read_text(encoding="utf-8")

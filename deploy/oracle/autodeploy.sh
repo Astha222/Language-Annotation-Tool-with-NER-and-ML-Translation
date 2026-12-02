@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Update the backend on the server from GitHub main, but only when that commit's CI passed.
-# Run by autodeploy.timer every 5 minutes (see README.md, "Automatic updates"); by hand: ./autodeploy.sh [--dry-run]
+# Run by autodeploy.timer every 5 minutes (see README.md, "Automatic updates"); by hand: ./autodeploy.sh [--dry-run | --check]
+# (--check only runs the health check). The backend's port is not published on the host (only Caddy reaches it), so every
+# check and backup goes through "docker compose exec".
 #
 # Pull-based on purpose: the server asks GitHub, so no SSH port has to be open to GitHub and no key is stored on GitHub.
 # Steps: lock -> fetch -> stop if nothing new / local changes / not a fast-forward / commit failed before -> wait until the
@@ -23,6 +25,11 @@ main() {
   [ "${1:-}" = "--dry-run" ] && dry_run=1
 
   log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$logfile"; }
+
+  if [ "${1:-}" = "--check" ]; then
+    healthy
+    return
+  fi
 
   exec 9>/tmp/annotation-autodeploy.lock
   flock -n 9 || { log "another update is running; skipped"; return 0; }
@@ -74,8 +81,8 @@ print("passed" if all(s == "success" for s in states) else
   local ts
   ts="$(date -u +%Y%m%d-%H%M%S)"
   mkdir -p "$backups"
-  docker exec oracle-postgres-1 pg_dump -U annotation -d annotationtool | gzip > "$backups/postgres-$ts.sql.gz"
-  docker exec oracle-mongo-1 mongodump --quiet --archive --gzip > "$backups/mongo-$ts.archive.gz"
+  (cd "$compose_dir" && docker compose exec -T postgres pg_dump -U annotation -d annotationtool) | gzip > "$backups/postgres-$ts.sql.gz"
+  (cd "$compose_dir" && docker compose exec -T mongo mongodump --quiet --archive --gzip) > "$backups/mongo-$ts.archive.gz"
   ls -1t "$backups"/postgres-*.sql.gz | tail -n +$((keep_backups + 1)) | xargs -r rm --
   ls -1t "$backups"/mongo-*.archive.gz | tail -n +$((keep_backups + 1)) | xargs -r rm --
   log "backups: $backups/*-$ts.*"
@@ -103,9 +110,14 @@ deploy() {                     # $1 = commit; the working tree has no local chan
 healthy() {                    # the API answers and no model failed to load (waits up to 10 minutes for slow first loads)
   local i status
   for i in $(seq 1 120); do
-    status="$(curl -fsS http://127.0.0.1:8000/health/models 2>/dev/null | python3 -c '
-import json, sys
-pre = json.load(sys.stdin).get("preload", {})
+    # asked inside the backend container: its port is not published on the host
+    status="$(cd "$compose_dir" && docker compose exec -T backend python -c '
+import json, urllib.request
+try:
+    pre = json.load(urllib.request.urlopen("http://127.0.0.1:8000/health/models", timeout=5)).get("preload", {})
+except Exception:
+    print("down")
+    raise SystemExit(0)
 s = [v.get("status") for v in pre.values()]
 print("failed" if "failed" in s else "loading" if any(x != "ready" for x in s) else "ready")
 ' 2>/dev/null || echo "down")"
