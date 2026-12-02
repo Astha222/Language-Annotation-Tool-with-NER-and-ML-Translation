@@ -1,14 +1,19 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  TextInput, ActivityIndicator, Platform, Alert,
+  TextInput, ActivityIndicator,
 } from 'react-native';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
 import AccessPicker, { AccessCatalog } from '../components/AccessPicker';
+import AdminUserDetails from '../components/AdminUserDetails';
+import AdminGroups from '../components/AdminGroups';
+import AdminFiles from '../components/AdminFiles';
+import AdminTasks from '../components/AdminTasks';
+import AdminSharedWork from '../components/AdminSharedWork';
 
-type AdminTab = 'users' | 'requests' | 'logs' | 'annotations';
+type AdminTab = 'users' | 'groups' | 'files' | 'tasks' | 'sharedwork' | 'requests' | 'logs' | 'annotations';
 
 interface OverviewStats {
   total_users: number;
@@ -111,6 +116,9 @@ export default function AdminScreen() {
   const [logs, setLogs] = useState<RentLog[]>([]);
   const [annotations, setAnnotations] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  const [detailsId, setDetailsId] = useState<number | null>(null);     // the user whose details are open
+  const [sharedOpen, setSharedOpen] = useState<number | null>(null);   // a shared copy to open in "Shared work"
+  const [version, setVersion] = useState(0);                            // makes the open details load again
 
   const [search, setSearch] = useState('');
   const [userFilter, setUserFilter] = useState('all');
@@ -173,10 +181,13 @@ export default function AdminScreen() {
   const [dPolicy, setDPolicy] = useState('');
   const [dExtras, setDExtras] = useState<string[]>([]);
 
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = (msg: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3500);
+    if (toastTimer.current) clearTimeout(toastTimer.current);      // the timer of an earlier message must not hide this one
+    toastTimer.current = setTimeout(() => setToast(null), 3500);
   };
+  useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
 
   const copyCreds = async (text: string) => {
     try {
@@ -235,6 +246,7 @@ export default function AdminScreen() {
         authHeaders(),
       );
       setAccessTarget(null);
+      setVersion((v) => v + 1);
       showToast(`Access updated for @${accessTarget.username}`, 'success');
       await loadAll();
     } catch (err: any) {
@@ -316,24 +328,6 @@ export default function AdminScreen() {
     } catch (err: any) {
       showToast(err?.response?.data?.detail || 'Update failed', 'error');
     } finally { setSaving(false); }
-  };
-
-  const handleDeleteUser = (u: AdminUser) => {
-    const msg = `Delete user "@${u.username}" and all their annotations? This cannot be undone.`;
-    const run = async () => {
-      try {
-        await axios.delete(`${BACKEND_URL}/api/admin/users/${u.id}`, authHeaders());
-        showToast(`Deleted @${u.username}`, 'info');
-        await loadAll();
-      } catch (err: any) {
-        showToast(err?.response?.data?.detail || 'Delete failed', 'error');
-      }
-    };
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined' && window.confirm(msg)) run();
-      return;
-    }
-    Alert.alert('Delete User', msg, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: run }]);
   };
 
   // ── Rental Actions ────────────────────────────────────────
@@ -503,8 +497,20 @@ export default function AdminScreen() {
 
         {/* Admin Sub-tabs */}
         <View style={styles.tabRow}>
-          <TouchableOpacity style={[styles.tabBtn, tab === 'users' && styles.tabBtnActive]} onPress={() => setTab('users')}>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'users' && styles.tabBtnActive]} onPress={() => { setDetailsId(null); setTab('users'); }}>
             <Text style={[styles.tabBtnText, tab === 'users' && styles.tabBtnTextActive]}>Users & IDs ({users.length})</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'groups' && styles.tabBtnActive]} onPress={() => setTab('groups')}>
+            <Text style={[styles.tabBtnText, tab === 'groups' && styles.tabBtnTextActive]}>Groups</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'files' && styles.tabBtnActive]} onPress={() => setTab('files')}>
+            <Text style={[styles.tabBtnText, tab === 'files' && styles.tabBtnTextActive]}>Files</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'tasks' && styles.tabBtnActive]} onPress={() => setTab('tasks')}>
+            <Text style={[styles.tabBtnText, tab === 'tasks' && styles.tabBtnTextActive]}>Tasks</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'sharedwork' && styles.tabBtnActive]} onPress={() => { setSharedOpen(null); setTab('sharedwork'); }}>
+            <Text style={[styles.tabBtnText, tab === 'sharedwork' && styles.tabBtnTextActive]}>Shared work</Text>
           </TouchableOpacity>
           <TouchableOpacity style={[styles.tabBtn, tab === 'requests' && styles.tabBtnActive]} onPress={() => setTab('requests')}>
             <Text style={[styles.tabBtnText, tab === 'requests' && styles.tabBtnTextActive]}>
@@ -517,13 +523,34 @@ export default function AdminScreen() {
           <TouchableOpacity style={[styles.tabBtn, tab === 'annotations' && styles.tabBtnActive]} onPress={() => setTab('annotations')}>
             <Text style={[styles.tabBtnText, tab === 'annotations' && styles.tabBtnTextActive]}>All Outputs</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.refreshBtn} onPress={loadAll}>
+          <TouchableOpacity style={styles.refreshBtn} onPress={() => { loadAll(); setVersion((v) => v + 1); }}>
             <Text style={styles.refreshBtnText}>{loading ? '…' : '↺ Refresh'}</Text>
           </TouchableOpacity>
         </View>
 
+        {/* GROUPS */}
+        {tab === 'groups' ? <AdminGroups key={version} token={token} showToast={showToast} /> : null}
+        {tab === 'files' ? <AdminFiles key={version} token={token} showToast={showToast} /> : null}
+        {tab === 'tasks' ? <AdminTasks key={version} token={token} showToast={showToast} onShared={(id) => { setSharedOpen(id); setTab('sharedwork'); }} /> : null}
+        {tab === 'sharedwork' ? <AdminSharedWork key={version} token={token} showToast={showToast} openId={sharedOpen} /> : null}
+
+        {/* ONE USER'S DETAILS */}
+        {tab === 'users' && detailsId !== null ? (
+          <AdminUserDetails
+            key={detailsId}
+            userId={detailsId}
+            token={token}
+            isSelf={detailsId === currentAdmin?.id}
+            version={version}
+            onBack={() => setDetailsId(null)}
+            onChanged={loadAll}
+            onAccess={openAccessModal}
+            showToast={showToast}
+          />
+        ) : null}
+
         {/* TAB 1: USERS & IDs */}
-        {tab === 'users' ? (
+        {tab === 'users' && detailsId === null ? (
           <View>
             <View style={styles.toolbar}>
               <TextInput
@@ -572,7 +599,9 @@ export default function AdminScreen() {
                         </View>
                         <View style={{ flex: 1 }}>
                           <View style={styles.badgeRow}>
-                            <Text style={styles.username}>@{u.username}</Text>
+                            <TouchableOpacity onPress={() => setDetailsId(u.id)}>
+                              <Text style={[styles.username, { textDecorationLine: 'underline' }]}>@{u.username}</Text>
+                            </TouchableOpacity>
                             <View style={[styles.badge, u.role === 'admin' ? styles.badgeAdmin : styles.badgeUser]}>
                               <Text style={[styles.badgeText, u.role === 'admin' ? styles.textAdmin : styles.textUser]}>
                                 {u.role.toUpperCase()}
@@ -620,6 +649,9 @@ export default function AdminScreen() {
                     ) : null}
 
                     <View style={styles.actionRow}>
+                      <TouchableOpacity style={styles.actGhost} onPress={() => setDetailsId(u.id)}>
+                        <Text style={styles.actGhostText}>Details</Text>
+                      </TouchableOpacity>
                       {u.role !== 'admin' ? (
                         <TouchableOpacity style={u.access_state === 'pending' ? styles.actGreen : styles.actGhost} onPress={() => openAccessModal(u)}>
                           <Text style={u.access_state === 'pending' ? styles.actGreenText : styles.actGhostText}>
@@ -655,9 +687,6 @@ export default function AdminScreen() {
                             <Text style={u.is_active ? styles.actAmberText : styles.actGreenText}>
                               {u.is_active ? 'Disable' : 'Enable'}
                             </Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity style={styles.actPink} onPress={() => handleDeleteUser(u)}>
-                            <Text style={styles.actPinkText}>Delete</Text>
                           </TouchableOpacity>
                         </>
                       ) : null}
@@ -783,6 +812,16 @@ export default function AdminScreen() {
                   </View>
                   <Text style={styles.noteLine} numberOfLines={2}>{a.original_text}</Text>
                   {a.translated_text ? <Text style={[styles.email, { marginTop: 4 }]} numberOfLines={2}>→ {a.translated_text}</Text> : null}
+                  <TouchableOpacity style={[styles.filterPill, { alignSelf: 'flex-start', marginTop: 8 }]}
+                    onPress={async () => {
+                      try {
+                        const r = await axios.post(`${BACKEND_URL}/api/admin/shared-annotations`, { annotation_id: a.id, title: `Example #${a.id}` }, authHeaders());
+                        showToast('A copy was made. Now choose who gets it.', 'success');
+                        setSharedOpen(r.data.id); setTab('sharedwork');
+                      } catch (err: any) { showToast(err?.response?.data?.detail || 'Could not share it', 'error'); }
+                    }}>
+                    <Text style={styles.filterPillText}>Share as example</Text>
+                  </TouchableOpacity>
                 </View>
               ))
             )}

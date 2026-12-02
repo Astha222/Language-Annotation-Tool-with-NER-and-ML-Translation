@@ -114,11 +114,13 @@ def _stop_job_threads(m, timeout=15):
 
 
 @pytest.fixture(autouse=True)
-def isolated(main_module, monkeypatch, tmp_path):
+def isolated(main_module, monkeypatch, tmp_path, tmp_path_factory):
     """Fresh fake Mongo, document folder, NER stand-in and provider state for every test."""
     m = main_module
     monkeypatch.setattr(m, "ner_collection", FakeCollection())
     monkeypatch.setattr(m, "DOC_DIR", tmp_path)
+    # never the real folder of shared files; not inside tmp_path, which some tests expect to stay empty
+    monkeypatch.setattr(m, "FILE_DIR", tmp_path_factory.mktemp("shared_files"))
     monkeypatch.setattr(m, "_ner_pipelines", {m.NER_MODEL_EN: fake_ner_pipeline, m.NER_MODEL_MULTI: fake_ner_pipeline, m.NER_MODEL_HI: fake_ner_pipeline})
     for name in m._blocked_until:
         m._blocked_until[name] = 0.0

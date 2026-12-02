@@ -9,6 +9,7 @@ __pycache__
 *.sqlite
 *.sqlite-journal
 tests/
+shared_files/
 evaluation/
 training/
 .git

@@ -36,3 +36,6 @@ evaluation/runs/
 Thumbs.db
 *.log
 scratch/
+
+# files the admin stores for sharing (FILE_DIR); back them up with the database, never commit them
+backend/shared_files/

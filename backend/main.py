@@ -1,16 +1,17 @@
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
-from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, case, func, or_
+from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, UniqueConstraint, case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 from dotenv import load_dotenv
 from typing import List, Optional
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as day_time, timedelta, timezone
+import csv, io
 import os, re, json, hashlib, hmac, logging, unicodedata, secrets, shutil, threading, time, uuid, tempfile, asyncio, requests as http_requests
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -137,6 +138,9 @@ class UserDB(Base):
     rent_used_saves     = Column(Integer, default=0)                           # results saved by hand; never more than the analyses used
     access_policy       = Column(String(30), default=access_policy.NO_ACCESS)  # see access_policy.py; empty or unknown = no access
     access_extras       = Column(Text, default="[]")                           # JSON list of extra permissions
+    session_version     = Column(Integer, default=0)            # part of every login; "log out everywhere" increases it
+    last_login_at       = Column(String(50), nullable=True)     # kept here because old activity rows are deleted
+    disabled_reason     = Column(String(300), nullable=True)    # the admin's own note; the user never sees it
     created_at          = Column(String(50), nullable=True)
     annotations         = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
 
@@ -188,6 +192,153 @@ class ActivityLogDB(Base):
     details     = Column(String(300), nullable=True)            # admin actions only, e.g. the old and the new policy
     created_at  = Column(String(40), nullable=False, index=True)    # UTC, always the same format, so it sorts as text
 
+class UserGroupDB(Base):
+    """A named list of users, used only to choose recipients. A group gives NO permission: access_policy.py does not know about groups."""
+    __tablename__ = "user_groups"
+    id          = Column(Integer, primary_key=True, index=True)
+    name        = Column(String(60), nullable=False)
+    name_key    = Column(String(120), unique=True, nullable=False)      # the name in lower case, so "Team A" and "team a" cannot both exist
+    description = Column(String(300), nullable=True)
+    created_at  = Column(String(50), nullable=False)
+
+class GroupMemberDB(Base):
+    __tablename__ = "group_members"
+    group_id = Column(Integer, ForeignKey("user_groups.id"), primary_key=True)
+    user_id  = Column(Integer, ForeignKey("users.id"), primary_key=True, index=True)
+    added_at = Column(String(50), nullable=False)
+
+class SharedFileDB(Base):
+    """A file the admin keeps to share. The original and its text are in FILE_DIR under disk_name; the file name is stored only here."""
+    __tablename__ = "shared_files"
+    id            = Column(Integer, primary_key=True, index=True)
+    disk_name     = Column(String(32), unique=True, nullable=False)        # random; never comes from the upload
+    title         = Column(String(120), nullable=False)
+    description   = Column(String(500), nullable=True)
+    original_name = Column(String(200), nullable=False)
+    size_bytes    = Column(Integer, nullable=False)
+    text_bytes    = Column(Integer, nullable=False, default=0)
+    chars         = Column(Integer, nullable=False, default=0)
+    has_text      = Column(Boolean, nullable=False, default=False)        # False: no text could be read (e.g. a scanned PDF): download only
+    uploaded_by   = Column(String(100), nullable=False)
+    created_at    = Column(String(50), nullable=False)
+
+class FileShareDB(Base):
+    """One "send" of a file: what the recipients may do with it, and until when."""
+    __tablename__ = "file_shares"
+    id              = Column(Integer, primary_key=True, index=True)
+    file_id         = Column(Integer, ForeignKey("shared_files.id"), nullable=False, index=True)
+    can_analyze     = Column(Boolean, nullable=False, default=False)      # viewing is always included
+    can_download    = Column(Boolean, nullable=False, default=False)
+    expires_at      = Column(String(50), nullable=True)                   # UTC, fixed format; empty = no end
+    recipient_count = Column(Integer, nullable=False, default=0)
+    created_by      = Column(String(100), nullable=False)
+    created_at      = Column(String(50), nullable=False)
+    revoked_at      = Column(String(50), nullable=True)
+
+class FileShareRecipientDB(Base):
+    """Who got a share and why. Someone chosen directly and through two groups has three rows, so removing them from one group ends only that."""
+    __tablename__ = "file_share_recipients"
+    __table_args__ = (UniqueConstraint("share_id", "user_id", "source_key"),)
+    id         = Column(Integer, primary_key=True, index=True)
+    share_id   = Column(Integer, ForeignKey("file_shares.id"), nullable=False, index=True)
+    user_id    = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    source_key = Column(String(30), nullable=False)                       # "user" | "all" | "group:<id>"
+    group_id   = Column(Integer, nullable=True, index=True)
+    added_at   = Column(String(50), nullable=False)
+
+class TaskDB(Base):
+    """Work the admin gives users: find the entities in a text and/or translate it. The text is a copy (pasted, or read from a library file
+    when the task was made), so later changes to the library do not change a task."""
+    __tablename__ = "tasks"
+    id             = Column(Integer, primary_key=True, index=True)
+    title          = Column(String(120), nullable=False)
+    instructions   = Column(Text, nullable=True)
+    kind           = Column(String(16), nullable=False)                 # ner | translate | both
+    source_lang    = Column(String(16), nullable=False, default="auto")
+    target_lang    = Column(String(16), nullable=True)
+    text           = Column(Text, nullable=False)
+    chars          = Column(Integer, nullable=False, default=0)
+    shared_file_id = Column(Integer, nullable=True)                     # the library file the text came from, if any
+    due_on         = Column(String(10), nullable=True)                  # the last day as the admin chose it (Indian time)
+    due_at         = Column(String(50), nullable=True)                  # UTC end of that day; work submitted later is marked late
+    created_by     = Column(String(100), nullable=False)
+    created_at     = Column(String(50), nullable=False)
+    cancelled_at   = Column(String(50), nullable=True)
+
+class TaskAssignmentDB(Base):
+    """One user's copy of a task and their work on it. Leaving a group does not remove it (the work may have started); the admin can."""
+    __tablename__ = "task_assignments"
+    __table_args__ = (UniqueConstraint("task_id", "user_id"),)
+    id                = Column(Integer, primary_key=True, index=True)
+    task_id           = Column(Integer, ForeignKey("tasks.id"), nullable=False, index=True)
+    user_id           = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    via               = Column(String(200), nullable=True)              # how it was given: chosen, a group, all users
+    status            = Column(String(16), nullable=False, default="assigned")   # assigned | in_progress | submitted | returned | approved
+    job_id            = Column(String(32), nullable=True)               # the last analysis
+    annotation_id     = Column(Integer, nullable=True)                  # the copy that analysis saved in the user's History
+    draft_translation = Column(Text, nullable=True)
+    draft_entities    = Column(Text, nullable=True)                     # JSON list; empty = not analysed yet
+    draft_version     = Column(Integer, nullable=False, default=0)      # increased by every change, so two windows cannot overwrite each other
+    late              = Column(Boolean, nullable=False, default=False)
+    review_comment    = Column(String(1000), nullable=True)
+    assigned_at       = Column(String(50), nullable=False)
+    started_at        = Column(String(50), nullable=True)
+    saved_at          = Column(String(50), nullable=True)
+    submitted_at      = Column(String(50), nullable=True)
+    reviewed_at       = Column(String(50), nullable=True)
+
+class SharedAnnotationDB(Base):
+    """A copy of saved work (or approved task work) that the admin shares as an example, read-only. Taken when it is made, so later
+    changes to the original do not change it. Deleting the author's account deletes it."""
+    __tablename__ = "shared_annotations"
+    id                   = Column(Integer, primary_key=True, index=True)
+    owner_id             = Column(Integer, nullable=True, index=True)       # whose work it is
+    source               = Column(String(160), nullable=False)              # for the owner and the admin: "saved work #12" or "task: Names"
+    source_annotation_id = Column(Integer, nullable=True)
+    title                = Column(String(120), nullable=False)
+    note                 = Column(String(500), nullable=True)
+    show_author          = Column(Boolean, nullable=False, default=False)  # recipients see the author's name only if the admin chose it
+    original_text        = Column(Text, nullable=False)
+    translated_text      = Column(Text, nullable=True)
+    entities             = Column(Text, nullable=False, default="[]")      # JSON list
+    entity_count         = Column(Integer, nullable=False, default=0)
+    source_lang          = Column(String(16), nullable=True)
+    target_lang          = Column(String(16), nullable=True)
+    chars                = Column(Integer, nullable=False, default=0)
+    created_by           = Column(String(100), nullable=False)
+    created_at           = Column(String(50), nullable=False)
+
+class AnnotationShareDB(Base):
+    """One "send" of a shared annotation: whether recipients may copy it into their History, and until when."""
+    __tablename__ = "annotation_shares"
+    id              = Column(Integer, primary_key=True, index=True)
+    item_id         = Column(Integer, ForeignKey("shared_annotations.id"), nullable=False, index=True)
+    can_copy        = Column(Boolean, nullable=False, default=False)
+    expires_at      = Column(String(50), nullable=True)
+    recipient_count = Column(Integer, nullable=False, default=0)
+    created_by      = Column(String(100), nullable=False)
+    created_at      = Column(String(50), nullable=False)
+    revoked_at      = Column(String(50), nullable=True)
+
+class AnnotationShareRecipientDB(Base):
+    """Who got a share and why (as for files: one row per way, so leaving one group ends only that)."""
+    __tablename__ = "annotation_share_recipients"
+    __table_args__ = (UniqueConstraint("share_id", "user_id", "source_key"),)
+    id         = Column(Integer, primary_key=True, index=True)
+    share_id   = Column(Integer, ForeignKey("annotation_shares.id"), nullable=False, index=True)
+    user_id    = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    source_key = Column(String(30), nullable=False)
+    group_id   = Column(Integer, nullable=True, index=True)
+    added_at   = Column(String(50), nullable=False)
+
+class AnnotationCopyDB(Base):
+    """A user copied a shared annotation into their History: once per item."""
+    __tablename__ = "annotation_copies"
+    item_id       = Column(Integer, primary_key=True)
+    user_id       = Column(Integer, primary_key=True, index=True)
+    annotation_id = Column(Integer, nullable=True)
+    created_at    = Column(String(50), nullable=False)
+
 class AnnotationDB(Base):
     __tablename__ = "annotations"
     id              = Column(Integer, primary_key=True, index=True)
@@ -222,6 +373,8 @@ class JobDB(Base):
     attempts    = Column(Integer, default=1)              # 2 = restarted once after a server restart
     charged_analyses = Column(Integer, default=0)         # rental usage taken when the job started (what did not succeed is given back)
     charged_chars    = Column(Integer, default=0)
+    shared_file_id   = Column(Integer, nullable=True)         # set when the job analyses a file the admin shared
+    task_assignment_id = Column(Integer, nullable=True)       # set when the job is a user's work on a task
     created     = Column(Float)
     updated     = Column(Float)
 
@@ -239,6 +392,8 @@ _JOB_COLUMN_MIGRATIONS = [
     ("mode", "VARCHAR(16) DEFAULT 'both'"),
     ("charged_analyses", "INTEGER DEFAULT 0"),
     ("charged_chars",    "INTEGER DEFAULT 0"),
+    ("shared_file_id",   "INTEGER"),
+    ("task_assignment_id", "INTEGER"),
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
@@ -255,6 +410,9 @@ _USER_COLUMN_MIGRATIONS = [
     ("rent_used_chars",    "INTEGER DEFAULT 0"),
     ("rent_used_saves",    "INTEGER DEFAULT 0"),
     ("access_extras",      "TEXT"),
+    ("session_version",    "INTEGER DEFAULT 0"),
+    ("last_login_at",      "VARCHAR(50)"),
+    ("disabled_reason",    "VARCHAR(300)"),
     ("created_at",         "VARCHAR(50)"),
 ]
 
@@ -368,7 +526,12 @@ def seed_admin_from_env():
                 db.add(admin)
                 logger.info(f"Created admin user '{username}' from the settings.")
         admin.is_active = True
+        admin.disabled_reason = None
         db.flush()                                  # a new account gets its id here
+        db.query(GroupMemberDB).filter(GroupMemberDB.user_id == admin.id).delete(synchronize_session=False)     # groups are for users only
+        db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == admin.id).delete(synchronize_session=False)   # the admin sees every file
+        db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.user_id == admin.id).delete(synchronize_session=False)
+        db.query(TaskAssignmentDB).filter(TaskAssignmentDB.user_id == admin.id).delete(synchronize_session=False)   # the admin has no tasks
         for other in db.query(UserDB).filter(UserDB.role == "admin", UserDB.id != admin.id).all():
             other.role = "user"
             logger.warning(f"'{other.username}' is no longer an admin: the only admin is ADMIN_USERNAME ('{admin.username}').")
@@ -486,7 +649,10 @@ async def lifespan(_app):
     configure_threads()
     await asyncio.to_thread(preload_models)         # requests are accepted only after this returns
     await asyncio.to_thread(recover_jobs)           # restart document jobs interrupted by the last shutdown (M6)
+    await asyncio.to_thread(clean_file_dir)
+    cleaner = asyncio.create_task(_purge_activity_log_daily())
     yield
+    cleaner.cancel()
 
 app = FastAPI(title="Language Annotation Tool API", lifespan=lifespan)
 
@@ -496,7 +662,7 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 @app.middleware("http")
 async def reject_oversized_uploads(request: Request, call_next):
     """Refuse obviously oversized uploads from the Content-Length header, before reading the body."""
-    if request.method == "POST" and request.url.path == "/api/documents":
+    if request.method == "POST" and request.url.path in ("/api/documents", "/api/admin/files"):
         length = request.headers.get("content-length", "")
         if length.isdigit() and int(length) > MAX_UPLOAD_BYTES + 1_000_000:
             return JSONResponse(status_code=413, content={"detail": f"File too large (max {MAX_UPLOAD_MB} MB)."})
@@ -625,9 +791,10 @@ def _check_permissions(user: UserDB, *needed: str, any_of: bool = False):
 
 def _log_activity(user_id: Optional[int], username: str, action: str, ok: bool = True, actor: Optional[str] = None,
                   source_lang: Optional[str] = None, target_lang: Optional[str] = None, chars: Optional[int] = None,
-                  ref_id=None, details: Optional[str] = None):
+                  ref_id=None, details: Optional[str] = None) -> bool:
     """Add one row to the activity log. Never pass text, results or file names. Call it after the request's own commit (it uses its own
-    connection). A failure is logged by type only and never breaks the request."""
+    connection). A failure is logged by type only and never breaks the request. Returns True if the row was saved: opening a user's full
+    text depends on it."""
     db = SessionLocal()
     try:
         db.add(ActivityLogDB(
@@ -637,11 +804,44 @@ def _log_activity(user_id: Optional[int], username: str, action: str, ok: bool =
             created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         ))
         db.commit()
+        return True
     except Exception as e:
         db.rollback()
         logger.warning(f"Could not write to the activity log ({type(e).__name__})")
+        return False
     finally:
         db.close()
+
+
+USER_LOG_DAYS = 180                                 # what users did
+ADMIN_LOG_DAYS = 365                                # what the admin did ("admin." actions)
+
+def purge_activity_log() -> int:
+    """Delete activity rows that are too old (at startup and once a day). Returns how many were deleted."""
+    now = datetime.now(timezone.utc)
+    user_limit, admin_limit = ((now - timedelta(days=d)).isoformat(timespec="microseconds") for d in (USER_LOG_DAYS, ADMIN_LOG_DAYS))
+    by_admin = ActivityLogDB.action.like("admin.%")
+    db = SessionLocal()
+    try:
+        deleted = db.query(ActivityLogDB).filter(or_(
+            by_admin & (ActivityLogDB.created_at < admin_limit), ~by_admin & (ActivityLogDB.created_at < user_limit),
+        )).delete(synchronize_session=False)
+        db.commit()
+        if deleted:
+            logger.info(f"Activity log: {deleted} old row(s) deleted.")
+        return deleted
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not delete old activity rows ({type(e).__name__})")
+        return 0
+    finally:
+        db.close()
+
+
+async def _purge_activity_log_daily():
+    while True:
+        await asyncio.to_thread(purge_activity_log)
+        await asyncio.sleep(24 * 3600)
 
 
 def _rental_days_left(user: UserDB) -> Optional[float]:
@@ -801,6 +1001,9 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise exc
     # A token issued for a deleted account (or before a password change) must not open the account that has this username now
     if not hmac.compare_digest(str(payload.get("acc") or "").encode("utf-8"), _account_fingerprint(user.hashed_password).encode("utf-8")):
+        raise exc
+    # "Log out everywhere" increases the account's number. Tokens from before this feature have none and count as 0, so nobody had to log in again
+    if payload.get("ver", 0) != int(user.session_version or 0):
         raise exc
     if user.is_active is False:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ACCESS_MESSAGES["disabled"])
@@ -1676,7 +1879,10 @@ def login_user(user: UserLogin, db: Session = Depends(get_db)):
     # Accounts that are waiting, expired, suspended or revoked may log in, but only to see their status (see require_permission)
     if not _is_admin(db_user):
         _sync_user_rental_expiry(db_user, db)
-    token = create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password)})
+    token = create_access_token({"sub": db_user.username, "acc": _account_fingerprint(db_user.hashed_password),
+                                 "ver": int(db_user.session_version or 0)})
+    db_user.last_login_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    db.commit()
     _log_activity(db_user.id, db_user.username, "login")
     return {"access_token": token, "token_type": "bearer"}
 
@@ -2137,16 +2343,27 @@ ACTIVE_JOB_STATES = ("queued", "running")
 MAX_JOB_ATTEMPTS = 2                # a job interrupted by a restart is restarted once automatically; after that the user restarts it
 JOB_SAVE_INTERVAL = 2.0             # seconds between progress writes (status changes are always written at once)
 _JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "mode", "status", "stage", "progress", "error",
-               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars")
+               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars", "shared_file_id",
+               "task_assignment_id")
 
-def _job_access_problem(user_id: int, mode: str) -> Optional[str]:
+def _job_access_problem(user_id: int, mode: str, shared_file_id: Optional[int] = None, task_assignment_id: Optional[int] = None) -> Optional[str]:
     """Why this user may not run a document job now, or None. A job runs in the background, long after the request was checked."""
     db = SessionLocal()
     try:
         user = db.get(UserDB, user_id)
         if user is None:
             return "This account no longer exists."
-        needed = ["documents.upload", "annotations.save"]
+        if shared_file_id is not None:
+            access = _shared_access(db, user, shared_file_id)
+            if not access or not access["analyze"]:
+                return "You can no longer analyse this shared file."
+        if task_assignment_id is not None:
+            a = db.get(TaskAssignmentDB, task_assignment_id)
+            t = db.get(TaskDB, a.task_id) if a else None
+            if a is None or a.user_id != user_id or t is None or t.cancelled_at or a.status not in TASK_WORKABLE:
+                return "This task can no longer be worked on."
+        needed = ["tasks.work" if task_assignment_id is not None else "shared.view" if shared_file_id is not None else "documents.upload",
+                  "annotations.save"]
         needed += ["ner.run"] if mode in ("ner", "both") else []
         needed += ["translate.run"] if mode in ("translate", "both") else []
         try:
@@ -2162,7 +2379,7 @@ def _stop_jobs_without_access(user_id: int):
     with JOBS_LOCK:
         live = [j for j in JOBS.values() if j["user_id"] == user_id and j["status"] in ACTIVE_JOB_STATES]
     for job in live:
-        if _job_access_problem(user_id, job.get("mode") or "both"):
+        if _job_access_problem(user_id, job.get("mode") or "both", job.get("shared_file_id"), job.get("task_assignment_id")):
             with JOBS_LOCK:
                 job["cancel"] = True
 
@@ -2208,7 +2425,8 @@ def _job_from_row(row: JobDB) -> dict:
             "target_lang": row.target_lang, "mode": row.mode or "both", "status": row.status, "stage": row.stage, "progress": row.progress or 0.0,
             "error": row.error, "warnings": json.loads(row.warnings or "[]"), "result": json.loads(row.result) if row.result else None,
             "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False,
-            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0}
+            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0, "shared_file_id": row.shared_file_id,
+            "task_assignment_id": row.task_assignment_id}
 
 def recover_jobs() -> dict:
     """At startup: jobs that were queued or running when the server stopped are restarted once from their saved document;
@@ -2432,7 +2650,7 @@ def _run_document_job(job_id: str):
             job.update(kw)
         _save_job(job, force="status" in kw)        # a new status is written at once; stage/progress at most every JOB_SAVE_INTERVAL
 
-    def log_job(ok, source=None, target=None, chars=None, annotation_id=None):
+    def log_job(ok, source=None, target=None, chars=None, annotation_id=None, part=None):
         db = SessionLocal()
         try:
             owner = db.get(UserDB, job["user_id"])
@@ -2440,7 +2658,7 @@ def _run_document_job(job_id: str):
         finally:
             db.close()
         if name:                                    # a deleted account gets no new rows
-            _log_activity(job["user_id"], name, f"document.{mode}", ok=ok, source_lang=source, target_lang=target, chars=chars,
+            _log_activity(job["user_id"], name, f"document.{part or mode}", ok=ok, source_lang=source, target_lang=target, chars=chars,
                           ref_id=annotation_id if annotation_id is not None else job_id)
 
     mode = job.get("mode", "both")
@@ -2474,7 +2692,8 @@ def _run_document_job(job_id: str):
 
     pool = None
     try:
-        problem = _job_access_problem(job["user_id"], mode)          # e.g. revoked while the job waited or the server restarted
+        # e.g. revoked while the job waited or the server restarted
+        problem = _job_access_problem(job["user_id"], mode, job.get("shared_file_id"), job.get("task_assignment_id"))
         if problem:
             raise RuntimeError(problem)
         update(status="running", stage="Reading document", progress=0.01)
@@ -2563,11 +2782,14 @@ def _run_document_job(job_id: str):
             annotation_id = row.id
         finally:
             db.close()
+        if job.get("task_assignment_id") and not _task_job_finished(job, annotation_id, translated, stored if run_ner_flag else None):
+            warnings.append("The result is in your History, but it could not be put into the task (it was submitted or removed meanwhile).")
 
         summary = _summarize_entities(entities) if entities else []
         translation_ok = attempted > failed
         _settle_job(job, int(run_ner_flag) + int(translation_ok))
-        log_job(True, src, tgt if run_tr_flag else None, len(text), annotation_id)
+        log_job(run_ner_flag or translation_ok, src, tgt if translation_ok else None, len(text), annotation_id,
+                part="ner" if run_ner_flag and not translation_ok else mode)
         update(status="done", stage="Done", progress=1.0, warnings=warnings, result={
             "annotation_id":    annotation_id,
             "mode":             mode,
@@ -2625,6 +2847,10 @@ def _own_job(job_id: str, user_id: int) -> dict:
 @app.post("/api/documents/{doc_id}/analyze", status_code=202)
 def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("documents.upload", "annotations.save"))):
     meta, _ = _load_doc(doc_id, current_user.id)
+    return _start_document_job(current_user, doc_id, meta, req)
+
+def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: DocumentAnalyzeRequest, shared_file_id: Optional[int] = None,
+                         task_assignment_id: Optional[int] = None) -> dict:
     mode = (req.mode or "both").lower().strip()
     if mode not in ("ner", "translate", "both"):
         raise HTTPException(status_code=400, detail="Invalid mode. Supported modes: 'ner', 'translate', 'both'.")
@@ -2643,7 +2869,7 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Dep
             "source_lang": req.source_lang, "target_lang": target_lang or "fr", "mode": mode,
             "status": "queued", "stage": "Queued", "progress": 0.0, "cancel": False,
             "error": None, "warnings": [], "result": None, "created": time.time(), "attempts": 1,
-            "charged_analyses": 0, "charged_chars": 0,
+            "charged_analyses": 0, "charged_chars": 0, "shared_file_id": shared_file_id, "task_assignment_id": task_assignment_id,
         }
     try:
         if _reserve_usage(current_user, parts, parts * doc_chars):
@@ -2726,6 +2952,16 @@ class AdminUserUpdate(BaseModel):
     role:         Optional[str] = None
     email:        Optional[str] = None
     new_password: Optional[str] = None
+    disabled_reason: Optional[str] = None       # only used while the account is disabled
+
+
+class GroupBody(BaseModel):
+    name:        str
+    description: Optional[str] = None
+
+
+class GroupMembersBody(BaseModel):
+    user_ids: List[int]
 
 
 class AdminRentGrant(BaseModel):
@@ -3083,6 +3319,1666 @@ def admin_create_user(
     return {"user": out, "generated_password": raw_password}
 
 
+# The admin chooses days in Indian time; the log stores UTC
+IST = timezone(timedelta(hours=5, minutes=30))
+MAX_RANGE_DAYS = 366
+
+
+def _ist_range(start: str, end: str) -> tuple:
+    """(first UTC time, first UTC time after the range, first day, last day) for whole Indian days. Default: the last 30 days."""
+    try:
+        last = date.fromisoformat(end) if end else datetime.now(IST).date()
+        first = date.fromisoformat(start) if start else last - timedelta(days=29)
+        if not (2000 <= first.year and last.year <= 2100):
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="Use dates like 2026-12-31.")
+    if first > last or (last - first).days >= MAX_RANGE_DAYS:
+        raise HTTPException(status_code=400, detail=f"The first day must not be after the last day, and at most {MAX_RANGE_DAYS} days can be shown.")
+    low, high = (datetime.combine(d, day_time.min, IST).astimezone(timezone.utc).isoformat(timespec="microseconds")
+                 for d in (first, last + timedelta(days=1)))
+    return low, high, first, last
+
+
+def _activity_query(db: Session, user: UserDB, low: str, high: str):
+    """Rows about this account. For the admin also what the admin did to other accounts."""
+    about = ActivityLogDB.user_id == user.id
+    if _is_admin(user):
+        about = or_(about, ActivityLogDB.actor == user.username)
+    return db.query(ActivityLogDB).filter(about, ActivityLogDB.created_at >= low, ActivityLogDB.created_at < high)
+
+
+def _find_user(db: Session, user_id: int) -> UserDB:
+    user = db.query(UserDB).filter(UserDB.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+@app.get("/api/admin/users/{user_id}")
+def admin_user_details(user_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    user = _find_user(db, user_id)
+    _sync_user_rental_expiry(user, db)
+    last_login = user.last_login_at or db.query(func.max(ActivityLogDB.created_at)).filter(
+        ActivityLogDB.user_id == user_id, ActivityLogDB.action == "login").scalar()
+    groups = (db.query(UserGroupDB).join(GroupMemberDB, GroupMemberDB.group_id == UserGroupDB.id)
+              .filter(GroupMemberDB.user_id == user_id).order_by(UserGroupDB.name_key).all())
+    return {**_admin_user_out(db, user), "last_login_at": last_login, "disabled_reason": user.disabled_reason,
+            "groups": [{"id": g.id, "name": g.name} for g in groups]}
+
+
+@app.get("/api/admin/users/{user_id}/usage")
+def admin_user_usage(user_id: int, start: str = "", end: str = "",
+                     db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    """How much the account used each feature. Only successful work counts; failures are counted separately."""
+    user = _find_user(db, user_id)
+    low, high, first, last = _ist_range(start, end)
+    rows = (_activity_query(db, user, low, high).filter(ActivityLogDB.user_id == user_id)
+            .with_entities(ActivityLogDB.action, ActivityLogDB.ok, func.count(ActivityLogDB.id), func.coalesce(func.sum(ActivityLogDB.chars), 0))
+            .group_by(ActivityLogDB.action, ActivityLogDB.ok).all())
+
+    def total(*actions):
+        picked = [r for r in rows if r[1] and r[0] in actions]
+        return {"count": int(sum(r[2] for r in picked)), "chars": int(sum(r[3] for r in picked))}
+
+    return {
+        "start": first.isoformat(), "end": last.isoformat(),
+        "ner": total("ner", "document.ner", "document.both"),
+        "translation": total("translate", "document.translate", "document.both"),
+        "uploads": total("document.upload"),
+        "saves": total("annotation.save", "document.ner", "document.translate", "document.both")["count"],     # a finished document is saved by itself
+        "exports": total("export")["count"],
+        "logins": total("login")["count"],
+        "failed": int(sum(r[2] for r in rows if not r[1])),
+    }
+
+
+@app.get("/api/admin/users/{user_id}/activity")
+def admin_user_activity(user_id: int, start: str = "", end: str = "", action: str = "", result: str = "all", page: int = 1, limit: int = 25,
+                        db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    user = _find_user(db, user_id)
+    low, high, first, last = _ist_range(start, end)
+    if result not in ("all", "ok", "failed"):
+        raise HTTPException(status_code=400, detail="result must be all, ok or failed")
+    page, limit = max(1, min(page, 1_000_000)), max(1, min(limit, 100))
+    q = _activity_query(db, user, low, high)
+    actions = sorted(r[0] for r in q.with_entities(ActivityLogDB.action).distinct())      # for the filter; not limited by the filters below
+    if action:
+        q = q.filter(ActivityLogDB.action == action)
+    if result != "all":
+        q = q.filter(ActivityLogDB.ok.is_(result == "ok"))
+    count = q.count()
+    rows = q.order_by(ActivityLogDB.created_at.desc(), ActivityLogDB.id.desc()).offset((page - 1) * limit).limit(limit).all()
+    return {
+        "start": first.isoformat(), "end": last.isoformat(), "actions": actions,
+        "total": count, "page": page, "pages": max(1, (count + limit - 1) // limit),
+        "items": [{"id": r.id, "created_at": r.created_at, "username": r.username, "actor": r.actor, "action": r.action, "ok": r.ok,
+                   "source_lang": r.source_lang, "target_lang": r.target_lang, "chars": r.chars, "ref_id": r.ref_id, "details": r.details} for r in rows],
+    }
+
+
+@app.post("/api/admin/users/{user_id}/logout")
+def admin_force_logout(user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """End every login of this account on all devices. The user can log in again; use Disable to prevent that."""
+    user, admin_name = _find_user(db, user_id), admin.username
+    username = user.username
+    db.query(UserDB).filter(UserDB.id == user_id).update(
+        {UserDB.session_version: func.coalesce(UserDB.session_version, 0) + 1}, synchronize_session=False)
+    db.commit()
+    _log_activity(user_id, username, "admin.force_logout", actor=admin_name)
+    return {"message": f"@{username} is logged out on all devices."}
+
+
+# ── groups ──────────────────────────────────────────────────────────────────
+def _find_group(db: Session, group_id: int) -> UserGroupDB:
+    group = db.query(UserGroupDB).filter(UserGroupDB.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Group not found")
+    return group
+
+
+def _group_out(group: UserGroupDB, members: int) -> dict:
+    return {"id": group.id, "name": group.name, "description": group.description, "created_at": group.created_at, "member_count": members}
+
+
+def _member_count(db: Session, group_id: int) -> int:
+    return db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id).count()
+
+
+def _fill_group(group: UserGroupDB, body: GroupBody):
+    name = " ".join(body.name.split())
+    if not 1 <= len(name) <= 60:
+        raise HTTPException(status_code=400, detail="The group name must have 1-60 characters.")
+    group.name, group.name_key = name, name.lower()
+    group.description = (body.description or "").strip()[:300] or None
+
+
+def _commit_group(db: Session, message: str):
+    """Commit; if something else changed the same data at the same moment, nothing is saved."""
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=message)
+
+
+@app.get("/api/admin/groups")
+def admin_list_groups(db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    counts = dict(db.query(GroupMemberDB.group_id, func.count(GroupMemberDB.user_id)).group_by(GroupMemberDB.group_id).all())
+    return {"groups": [_group_out(g, int(counts.get(g.id, 0))) for g in db.query(UserGroupDB).order_by(UserGroupDB.name_key).all()]}
+
+
+@app.post("/api/admin/groups", status_code=201)
+def admin_create_group(body: GroupBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    group = UserGroupDB(created_at=datetime.now(timezone.utc).isoformat())
+    _fill_group(group, body)
+    db.add(group)
+    _commit_group(db, "A group with this name already exists.")
+    out = _group_out(group, 0)
+    _log_activity(admin.id, admin.username, "admin.group_create", ref_id=out["id"], details=out["name"])
+    return out
+
+
+@app.get("/api/admin/groups/{group_id}")
+def admin_group_details(group_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    group = _find_group(db, group_id)
+    members = (db.query(UserDB).join(GroupMemberDB, GroupMemberDB.user_id == UserDB.id)
+               .filter(GroupMemberDB.group_id == group_id).order_by(func.lower(UserDB.username)).all())
+    return {**_group_out(group, len(members)),
+            "members": [{"id": u.id, "username": u.username, "email": u.email, "access_state": _access_state(u),
+                         "access_policy_label": access_policy.label(u.access_policy)} for u in members]}
+
+
+@app.patch("/api/admin/groups/{group_id}")
+def admin_update_group(group_id: int, body: GroupBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    group = _find_group(db, group_id)
+    old_name = group.name
+    _fill_group(group, body)
+    _commit_group(db, "A group with this name already exists.")
+    out = _group_out(group, _member_count(db, group_id))
+    _log_activity(admin.id, admin.username, "admin.group_update", ref_id=group_id,
+                  details=f"{old_name} -> {out['name']}" if old_name != out["name"] else out["name"])
+    return out
+
+
+@app.delete("/api/admin/groups/{group_id}")
+def admin_delete_group(group_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the group only: its members and their data stay."""
+    name = _find_group(db, group_id).name
+    affected = {r[0] for r in db.query(FileShareRecipientDB.user_id).filter(FileShareRecipientDB.group_id == group_id)}
+    ended = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.group_id == group_id).delete(synchronize_session=False)
+    db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.group_id == group_id).delete(synchronize_session=False)
+    db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id).delete(synchronize_session=False)
+    db.query(UserGroupDB).filter(UserGroupDB.id == group_id).delete(synchronize_session=False)
+    _commit_group(db, "The group was changed at the same time. Please try again.")
+    _log_activity(admin.id, admin.username, "admin.group_delete", ref_id=group_id,
+                  details=name + (f"; {ended} shared-file access(es) from this group ended" if ended else ""))
+    for uid in affected:
+        _stop_jobs_without_access(uid)
+    return {"message": f"Group '{name}' deleted. Its members keep their accounts and data."}
+
+
+@app.post("/api/admin/groups/{group_id}/members")
+def admin_add_group_members(group_id: int, body: GroupMembersBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Add users. If one of them cannot be added, nobody is added."""
+    name = _find_group(db, group_id).name
+    wanted = set(body.user_ids)
+    if not 1 <= len(wanted) <= 500:
+        raise HTTPException(status_code=400, detail="Choose between 1 and 500 users.")
+    users = db.query(UserDB).filter(UserDB.id.in_(wanted)).all()
+    if len(users) != len(wanted):
+        raise HTTPException(status_code=400, detail="One of these users no longer exists. Nobody was added.")
+    if any(_is_admin(u) for u in users):
+        raise HTTPException(status_code=400, detail="The admin cannot be a member of a group. Nobody was added.")
+    present = {r[0] for r in db.query(GroupMemberDB.user_id).filter(GroupMemberDB.group_id == group_id)}
+    added = sorted((u.id, u.username) for u in users if u.id not in present)
+    now = datetime.now(timezone.utc).isoformat()
+    for uid, _ in added:
+        db.add(GroupMemberDB(group_id=group_id, user_id=uid, added_at=now))
+    _commit_group(db, "The group was changed at the same time. Please try again.")
+    admin_name = admin.username
+    for uid, username in added:
+        _log_activity(uid, username, "admin.group_add", actor=admin_name, ref_id=group_id, details=name)
+    return {"added": len(added), "member_count": _member_count(db, group_id)}
+
+
+@app.delete("/api/admin/groups/{group_id}/members/{user_id}")
+def admin_remove_group_member(group_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    name, username = _find_group(db, group_id).name, _find_user(db, user_id).username
+    removed = db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id, GroupMemberDB.user_id == user_id).delete(synchronize_session=False)
+    if not removed:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="This user is not in the group.")
+    # access that came through this group ends; access from other groups, direct shares or "all users" stays
+    ended = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.group_id == group_id, FileShareRecipientDB.user_id == user_id).delete(synchronize_session=False)
+    db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.group_id == group_id, AnnotationShareRecipientDB.user_id == user_id).delete(
+        synchronize_session=False)
+    db.commit()
+    _log_activity(user_id, username, "admin.group_remove", actor=admin.username, ref_id=group_id,
+                  details=name + (f"; {ended} shared-file access(es) from this group ended" if ended else ""))
+    if ended:
+        _stop_jobs_without_access(user_id)
+    return {"removed": 1, "member_count": _member_count(db, group_id)}
+
+
+# =======================================================
+# SHARED FILES: the admin's file library, and what each user may do with a shared file
+# =======================================================
+# Kept for good, unlike uploads in DOC_DIR (which are deleted after a few hours). Point FILE_DIR at a persistent volume and back it up
+# together with the database.
+FILE_DIR = Path(os.getenv("FILE_DIR", "").strip() or Path(__file__).resolve().parent / "shared_files")
+FILE_DIR.mkdir(parents=True, exist_ok=True)
+SHARED_PAGE_CHARS = 5000
+MAX_SHARE_DAYS = 3650
+_FILE_LOCK = threading.Lock()                       # one stored-size check and insert at a time, so the total cannot pass the limit
+
+
+def _shared_limit_bytes() -> int:
+    try:
+        return int(float(os.getenv("SHARED_FILES_MAX_GB", "5")) * 1024 ** 3)
+    except ValueError:
+        return 5 * 1024 ** 3
+
+
+def _file_paths(f: SharedFileDB) -> tuple:
+    return FILE_DIR / f"{f.disk_name}.bin", FILE_DIR / f"{f.disk_name}.txt"
+
+
+def clean_file_dir() -> dict:
+    """At startup: delete uploads that never finished (older than an hour). Files without a database row are only reported: if the server is
+    pointed at another database by mistake, deleting them would destroy real files."""
+    cutoff, removed, unknown = time.time() - 3600, 0, 0
+    db = SessionLocal()
+    try:
+        known = {r[0] for r in db.query(SharedFileDB.disk_name)}
+    except Exception as e:
+        logger.warning(f"Could not check the shared files ({type(e).__name__})")
+        return {"removed": 0, "unknown": 0}
+    finally:
+        db.close()
+    for p in FILE_DIR.iterdir():
+        try:
+            if ".part" in p.name or ".upload" in p.name:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+            elif p.stem not in known:
+                unknown += 1
+        except OSError:
+            pass
+    if removed or unknown:
+        logger.warning(f"Shared files folder: {removed} unfinished upload(s) removed; {unknown} file(s) without a database row kept (check FILE_DIR and the database).")
+    return {"removed": removed, "unknown": unknown}
+
+
+def _active_shares(db: Session, user_id: int, file_id: Optional[int] = None):
+    """Shares that reach this user now: not revoked, not expired."""
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    q = (db.query(FileShareDB).join(FileShareRecipientDB, FileShareRecipientDB.share_id == FileShareDB.id)
+         .filter(FileShareRecipientDB.user_id == user_id, FileShareDB.revoked_at.is_(None),
+                 or_(FileShareDB.expires_at.is_(None), FileShareDB.expires_at > now)))
+    if file_id is not None:
+        q = q.filter(FileShareDB.file_id == file_id)
+    return q.distinct().all()
+
+
+def _shared_access(db: Session, user: UserDB, file_id: int) -> Optional[dict]:
+    """What this user may do with this file now. Both the account and at least one active share must allow it; None = nothing."""
+    perms = _permissions(user)
+    if "shared.view" not in perms:
+        return None
+    shares = _active_shares(db, user.id, file_id)
+    if not shares:
+        return None
+    ends = [s.expires_at for s in shares]
+    return {
+        "view": True,
+        "analyze": any(s.can_analyze for s in shares) and "annotations.save" in perms and bool({"ner.run", "translate.run"} & perms),
+        "download": any(s.can_download for s in shares) and "files.download" in perms,
+        "expires_at": None if None in ends else max(ends),
+        "shared_at": max(s.created_at for s in shares),
+    }
+
+
+def _file_for(db: Session, user: UserDB, file_id: int, need: str) -> tuple:
+    """(file, access) if the user may do `need` (view | analyze | download). A file the user cannot see does not exist for them."""
+    f = db.query(SharedFileDB).filter(SharedFileDB.id == file_id).first()
+    access = _shared_access(db, user, file_id) if f else None
+    if not access:
+        raise HTTPException(status_code=404, detail="File not found.")
+    if not access[need]:
+        raise HTTPException(status_code=403, detail="You may not do this with this file. Please contact the administrator.")
+    return f, access
+
+
+def _file_out(f: SharedFileDB) -> dict:
+    return {"id": f.id, "title": f.title, "description": f.description, "original_name": f.original_name, "size_bytes": f.size_bytes,
+            "chars": f.chars, "has_text": f.has_text, "created_at": f.created_at}
+
+
+def _download(f: SharedFileDB) -> FileResponse:
+    original, _ = _file_paths(f)
+    if not original.exists():
+        raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
+    # always saved, never opened in the browser: an HTML file or a macro must not run as part of this site
+    return FileResponse(original, media_type="application/octet-stream", filename=f.original_name,
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+
+# ── what users see ──────────────────────────────────────────────────────────
+class SharedAnalyzeRequest(BaseModel):
+    source_lang: str = "auto"
+    target_lang: Optional[str] = "fr"
+    mode: Optional[str] = "both"
+
+
+@app.get("/api/shared/files")
+def list_shared_files(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view"))):
+    """Files shared with this user, newest share first. Other recipients are never shown."""
+    ids = {s.file_id for s in _active_shares(db, current_user.id)}
+    out = []
+    for f in db.query(SharedFileDB).filter(SharedFileDB.id.in_(ids)).all() if ids else []:
+        access = _shared_access(db, current_user, f.id)
+        if access:
+            out.append({**_file_out(f), "can_analyze": access["analyze"] and f.has_text and f.chars <= MAX_DOC_CHARS,
+                        "can_download": access["download"], "expires_at": access["expires_at"], "shared_at": access["shared_at"]})
+    return {"files": sorted(out, key=lambda x: x["shared_at"], reverse=True)}
+
+
+@app.get("/api/shared/files/{file_id}/text")
+def read_shared_file(file_id: int, page: int = 1, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view"))):
+    """The text read from the file, in pages. The original file is never shown in the browser."""
+    f, _ = _file_for(db, current_user, file_id, "view")
+    if not f.has_text:
+        raise HTTPException(status_code=400, detail="No text could be read from this file (for example a scanned PDF). It can only be downloaded, if the administrator allows it.")
+    _, text_path = _file_paths(f)
+    try:
+        text = text_path.read_text(encoding="utf-8")
+    except OSError:
+        raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
+    pages = max(1, -(-len(text) // SHARED_PAGE_CHARS))
+    page = max(1, min(page, pages))
+    if page == 1:
+        _log_activity(current_user.id, current_user.username, "shared.view", ref_id=f.id)
+    return {"id": f.id, "title": f.title, "page": page, "pages": pages, "chars": len(text),
+            "text": text[(page - 1) * SHARED_PAGE_CHARS: page * SHARED_PAGE_CHARS]}
+
+
+@app.get("/api/shared/files/{file_id}/download")
+def download_shared_file(file_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view", "files.download"))):
+    f, _ = _file_for(db, current_user, file_id, "download")
+    response = _download(f)
+    _log_activity(current_user.id, current_user.username, "shared.download", ref_id=f.id)
+    return response
+
+
+@app.post("/api/shared/files/{file_id}/analyze", status_code=202)
+def analyze_shared_file(file_id: int, req: SharedAnalyzeRequest, db: Session = Depends(get_db),
+                        current_user: UserDB = Depends(require_permission("shared.view", "annotations.save"))):
+    """Analyse a shared file like an uploaded document. The result, with the text, is saved in the user's own history and stays there when
+    access to the file ends."""
+    f, _ = _file_for(db, current_user, file_id, "analyze")
+    if not f.has_text:
+        raise HTTPException(status_code=400, detail="No text could be read from this file, so it cannot be analysed.")
+    if f.chars > MAX_DOC_CHARS:
+        raise HTTPException(status_code=413, detail=f"This file has {f.chars:,} characters of text; the limit for an analysis is {MAX_DOC_CHARS:,}.")
+    _, text_path = _file_paths(f)
+    doc_id = uuid.uuid4().hex                       # a private copy for this job, like an uploaded document (deleted after a few hours)
+    try:
+        (DOC_DIR / f"{doc_id}.txt").write_text(text_path.read_text(encoding="utf-8"), encoding="utf-8")
+    except OSError:
+        raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
+    meta = {"user_id": current_user.id, "filename": f.original_name, "size": f.size_bytes, "chars": f.chars, "info": {}, "shared_file_id": f.id}
+    (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+    try:
+        started = _start_document_job(current_user, doc_id, meta,
+                                      DocumentAnalyzeRequest(source_lang=req.source_lang, target_lang=req.target_lang, mode=req.mode), shared_file_id=f.id)
+    except Exception:
+        for ext in (".txt", ".json"):
+            (DOC_DIR / f"{doc_id}{ext}").unlink(missing_ok=True)
+        raise
+    _log_activity(current_user.id, current_user.username, "shared.analyze", ref_id=f.id, chars=f.chars)
+    return started
+
+
+# ── the admin's library ─────────────────────────────────────────────────────
+class FileUpdate(BaseModel):
+    title:       Optional[str] = None
+    description: Optional[str] = None
+
+
+class ShareBody(BaseModel):
+    user_ids:     List[int] = []
+    group_ids:    List[int] = []
+    all_users:    bool = False
+    can_analyze:  bool = False
+    can_download: bool = False
+    expires_on:   Optional[str] = None             # the last day of access (Indian time), e.g. 2026-12-31; empty = no end
+    fingerprint:  Optional[str] = None             # from the preview: the list must not have changed
+
+
+def _find_file(db: Session, file_id: int) -> SharedFileDB:
+    f = db.query(SharedFileDB).filter(SharedFileDB.id == file_id).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="File not found.")
+    return f
+
+
+def _stored_bytes(db: Session) -> int:
+    return int(db.query(func.coalesce(func.sum(SharedFileDB.size_bytes + SharedFileDB.text_bytes), 0)).scalar() or 0)
+
+
+@app.get("/api/admin/files")
+def admin_list_files(search: str = "", db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    q = db.query(SharedFileDB)
+    if search.strip():
+        like = f"%{search.strip().lower()}%"
+        q = q.filter(or_(func.lower(SharedFileDB.title).like(like), func.lower(SharedFileDB.original_name).like(like)))
+    files = q.order_by(SharedFileDB.id.desc()).all()
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    reach = dict(db.query(FileShareDB.file_id, func.count(func.distinct(FileShareRecipientDB.user_id)))
+                 .join(FileShareRecipientDB, FileShareRecipientDB.share_id == FileShareDB.id)
+                 .filter(FileShareDB.revoked_at.is_(None), or_(FileShareDB.expires_at.is_(None), FileShareDB.expires_at > now))
+                 .group_by(FileShareDB.file_id).all())
+    return {"files": [{**_file_out(f), "recipients": int(reach.get(f.id, 0))} for f in files],
+            "stored_bytes": _stored_bytes(db), "limit_bytes": _shared_limit_bytes(), "max_file_bytes": MAX_UPLOAD_BYTES}
+
+
+@app.post("/api/admin/files", status_code=201)
+def admin_upload_file(file: UploadFile = File(...), title: str = Form(""), description: str = Form(""),
+                      db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Keep a file for sharing. Its text is read now; if none can be read the file can only be downloaded."""
+    name = Path(file.filename or "file").name[:200]
+    try:
+        ext = doc_extract.check_supported(name)
+    except doc_extract.ExtractionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    disk = uuid.uuid4().hex
+    upload, original, text_file = FILE_DIR / f"{disk}.upload{ext}", FILE_DIR / f"{disk}.bin", FILE_DIR / f"{disk}.txt"
+    keep = False
+    try:
+        size = 0
+        with open(upload, "wb") as out:
+            while True:
+                buf = file.file.read(1024 * 1024)
+                if not buf:
+                    break
+                size += len(buf)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail=f"File too large (max {MAX_UPLOAD_MB} MB).")
+                out.write(buf)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="The file is empty.")
+        try:
+            text, _info = doc_extract.extract_text(upload, name)
+        except doc_extract.ExtractionError:
+            text = ""
+        text_bytes = len(text.encode("utf-8"))
+        part = FILE_DIR / f"{disk}.txt.part"
+        part.write_text(text, encoding="utf-8")
+        with _FILE_LOCK:
+            if _stored_bytes(db) + size + text_bytes > _shared_limit_bytes():
+                raise HTTPException(status_code=413, detail="The storage limit for shared files is reached. Delete files you no longer need, "
+                                                            "or raise SHARED_FILES_MAX_GB on the server.")
+            os.replace(upload, original)
+            os.replace(part, text_file)
+            row = SharedFileDB(disk_name=disk, title=(" ".join(title.split()) or Path(name).stem or name)[:120],
+                               description=description.strip()[:500] or None, original_name=name, size_bytes=size,
+                               text_bytes=text_bytes, chars=len(text), has_text=bool(text.strip()), uploaded_by=admin.username,
+                               created_at=datetime.now(timezone.utc).isoformat())
+            db.add(row)
+            db.commit()
+            keep = True
+    finally:
+        if not keep:                                # nothing half-finished stays behind
+            db.rollback()
+            for p in (upload, original, text_file, FILE_DIR / f"{disk}.txt.part"):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    db.refresh(row)
+    out = {**_file_out(row), "recipients": 0}
+    _log_activity(admin.id, admin.username, "admin.file_upload", ref_id=row.id, chars=row.chars)
+    return out
+
+
+@app.get("/api/admin/files/{file_id}")
+def admin_file_details(file_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    """The file, every share of it, and who can use it now (with what each person may really do)."""
+    f = _find_file(db, file_id)
+    shares = db.query(FileShareDB).filter(FileShareDB.file_id == file_id).order_by(FileShareDB.id.desc()).all()
+    rows = (db.query(FileShareRecipientDB, UserDB).join(UserDB, UserDB.id == FileShareRecipientDB.user_id)
+            .filter(FileShareRecipientDB.share_id.in_([s.id for s in shares])).all()) if shares else []
+    groups = {g.id: g.name for g in db.query(UserGroupDB).all()}
+    people: dict = {}
+    for r, u in rows:
+        entry = people.setdefault(u.id, {"user": u, "via": set()})
+        entry["via"].add("all users" if r.source_key == "all" else "chosen" if r.source_key == "user" else f"group: {groups.get(r.group_id, '(deleted)')}")
+    recipients = []
+    for uid, entry in people.items():
+        access = _shared_access(db, entry["user"], file_id)
+        recipients.append({"id": uid, "username": entry["user"].username, "via": sorted(entry["via"]),
+                           "can_view": bool(access), "can_analyze": bool(access and access["analyze"]), "can_download": bool(access and access["download"])})
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return {**_file_out(f), "uploaded_by": f.uploaded_by,
+            "shares": [{"id": s.id, "can_analyze": s.can_analyze, "can_download": s.can_download, "expires_at": s.expires_at,
+                        "recipient_count": s.recipient_count, "created_by": s.created_by, "created_at": s.created_at, "revoked_at": s.revoked_at,
+                        "active": s.revoked_at is None and (s.expires_at is None or s.expires_at > now)} for s in shares],
+            "recipients": sorted(recipients, key=lambda x: x["username"].lower())}
+
+
+@app.patch("/api/admin/files/{file_id}")
+def admin_update_file(file_id: int, body: FileUpdate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    f = _find_file(db, file_id)
+    if body.title is not None:
+        title = " ".join(body.title.split())
+        if not 1 <= len(title) <= 120:
+            raise HTTPException(status_code=400, detail="The title must have 1-120 characters.")
+        f.title = title
+    if body.description is not None:
+        f.description = body.description.strip()[:500] or None
+    db.commit()
+    db.refresh(f)
+    _log_activity(admin.id, admin.username, "admin.file_update", ref_id=file_id)
+    return _file_out(f)
+
+
+@app.delete("/api/admin/files/{file_id}")
+def admin_delete_file(file_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the file and every share of it. Results that users already saved from it stay in their history."""
+    f = _find_file(db, file_id)
+    paths = _file_paths(f)
+    share_ids = [r[0] for r in db.query(FileShareDB.id).filter(FileShareDB.file_id == file_id)]
+    affected = {r[0] for r in db.query(FileShareRecipientDB.user_id).filter(FileShareRecipientDB.share_id.in_(share_ids))} if share_ids else set()
+    if share_ids:
+        db.query(FileShareRecipientDB).filter(FileShareRecipientDB.share_id.in_(share_ids)).delete(synchronize_session=False)
+        db.query(FileShareDB).filter(FileShareDB.id.in_(share_ids)).delete(synchronize_session=False)
+    db.delete(f)
+    db.commit()
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"Could not delete a stored file ({type(e).__name__}); it is reported at the next start")
+    _log_activity(admin.id, admin.username, "admin.file_delete", ref_id=file_id, details=f"{len(affected)} user(s) lost access")
+    for uid in affected:
+        _stop_jobs_without_access(uid)
+    return {"message": "File deleted.", "users_lost_access": len(affected)}
+
+
+@app.get("/api/admin/files/{file_id}/download")
+def admin_download_file(file_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    f = _find_file(db, file_id)
+    response = _download(f)
+    _log_activity(admin.id, admin.username, "admin.file_download", ref_id=file_id)
+    return response
+
+
+def _last_day_utc(value: Optional[str], what: str) -> Optional[str]:
+    """A last day chosen in Indian time (e.g. 2026-12-31), as the UTC moment it ends. Empty = no last day."""
+    if not (value or "").strip():
+        return None
+    try:
+        last = date.fromisoformat(value.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Use a date like 2026-12-31 for {what}.")
+    today = datetime.now(IST).date()
+    if not today <= last <= today + timedelta(days=MAX_SHARE_DAYS):
+        raise HTTPException(status_code=400, detail=f"The last day must be between today and {MAX_SHARE_DAYS} days from now.")
+    return datetime.combine(last + timedelta(days=1), day_time.min, IST).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _collect_recipients(db: Session, user_ids: List[int], group_ids: List[int], all_users: bool) -> tuple:
+    """(sources, groups, accounts) for a choice of users, groups and/or all users: why each account is in it, the group names, the accounts."""
+    if not (user_ids or group_ids or all_users):
+        raise HTTPException(status_code=400, detail="Choose at least one user, a group or all users.")
+    if len(set(user_ids)) > 1000 or len(set(group_ids)) > 200:
+        raise HTTPException(status_code=400, detail="Too many users or groups at once.")
+    sources: dict = {}
+    users = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(user_ids))).all()} if user_ids else {}
+    if len(users) != len(set(user_ids)):
+        raise HTTPException(status_code=400, detail="One of the chosen users no longer exists. Please choose again.")
+    for uid in users:
+        sources.setdefault(uid, set()).add(("user", None))
+    groups = {}
+    if group_ids:
+        groups = {g.id: g.name for g in db.query(UserGroupDB).filter(UserGroupDB.id.in_(set(group_ids))).all()}
+        if len(groups) != len(set(group_ids)):
+            raise HTTPException(status_code=400, detail="One of the chosen groups no longer exists. Please choose again.")
+        for gid, uid in db.query(GroupMemberDB.group_id, GroupMemberDB.user_id).filter(GroupMemberDB.group_id.in_(groups)).all():
+            sources.setdefault(uid, set()).add((f"group:{gid}", gid))
+    if all_users:
+        for (uid,) in db.query(UserDB.id).all():
+            sources.setdefault(uid, set()).add(("all", None))
+    everyone = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(sources))).all()} if sources else {}
+    return sources, groups, everyone
+
+
+def _plan_share(db: Session, f: SharedFileDB, body: ShareBody) -> dict:
+    """Who would get this share, who cannot, and who could only view. The same answer for the same data, so a send can check that
+    nothing changed since the preview."""
+    sources, groups, everyone = _collect_recipients(db, body.user_ids, body.group_ids, body.all_users)
+    expires_at = _last_day_utc(body.expires_on, "the last day of access")
+    recipients, excluded, limited = [], [], []
+    for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
+        u = everyone[uid]
+        if _is_admin(u):
+            if ("user", None) in sources[uid]:
+                excluded.append({"id": uid, "username": u.username, "reason": "The admin sees every file."})
+            continue                                # "all users" and groups never include the admin
+        perms, state = _permissions(u), _access_state(u)
+        if "shared.view" not in perms:
+            reason = {"pending": "Waiting for approval", "disabled": "Disabled", "expired": "Rented ID expired", "suspended": "Rented ID suspended",
+                      "revoked": "Rented ID revoked"}.get(state, "No permission to see shared items")
+            excluded.append({"id": uid, "username": u.username, "reason": reason})
+            continue
+        via = sorted("chosen" if k == "user" else "all users" if k == "all" else f"group: {groups[g]}" for k, g in sources[uid])
+        recipients.append({"id": uid, "username": u.username, "via": via, "sources": sorted(sources[uid], key=lambda s: s[0])})
+        missing = []
+        if body.can_analyze and not ("annotations.save" in perms and {"ner.run", "translate.run"} & perms):
+            missing.append("cannot analyse (account policy)")
+        if body.can_download and "files.download" not in perms:
+            missing.append("cannot download (Download is off for the account)")
+        if missing:
+            limited.append({"id": uid, "username": u.username, "reason": "; ".join(missing)})
+    digest = hashlib.sha256(json.dumps([f.id, body.can_analyze, body.can_download, expires_at,
+                                        [[r["id"], r["sources"]] for r in recipients], [e["id"] for e in excluded]], default=str).encode()).hexdigest()
+    return {"recipients": recipients, "excluded": excluded, "limited": limited, "expires_at": expires_at, "fingerprint": digest}
+
+
+def _public_plan(plan: dict) -> dict:
+    return {"recipients": [{k: r[k] for k in ("id", "username", "via")} for r in plan["recipients"]],
+            "excluded": plan["excluded"], "limited": plan["limited"], "expires_at": plan["expires_at"], "fingerprint": plan["fingerprint"]}
+
+
+@app.post("/api/admin/files/{file_id}/share/preview")
+def admin_preview_share(file_id: int, body: ShareBody, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    return _public_plan(_plan_share(db, _find_file(db, file_id), body))
+
+
+@app.post("/api/admin/files/{file_id}/share", status_code=201)
+def admin_share_file(file_id: int, body: ShareBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Send the file exactly to the people the preview showed. Users who join later do not get it."""
+    f = _find_file(db, file_id)
+    plan = _plan_share(db, f, body)
+    if body.fingerprint != plan["fingerprint"]:
+        raise HTTPException(status_code=409, detail="The list of recipients changed since the preview. Please look at the new preview and send again.")
+    if not plan["recipients"]:
+        raise HTTPException(status_code=400, detail="Nobody in this choice can receive the file.")
+    now = datetime.now(timezone.utc).isoformat()
+    share = FileShareDB(file_id=file_id, can_analyze=body.can_analyze, can_download=body.can_download, expires_at=plan["expires_at"],
+                        recipient_count=len(plan["recipients"]), created_by=admin.username, created_at=now)
+    db.add(share)
+    db.flush()
+    for r in plan["recipients"]:
+        for key, gid in r["sources"]:
+            db.add(FileShareRecipientDB(share_id=share.id, user_id=r["id"], source_key=key, group_id=gid, added_at=now))
+    db.commit()
+    rights = "view" + (" + analyse" if body.can_analyze else "") + (" + download" if body.can_download else "")
+    admin_name = admin.username
+    for r in plan["recipients"]:
+        _log_activity(r["id"], r["username"], "admin.file_share", actor=admin_name, ref_id=file_id,
+                      details=f"share #{share.id}: {rights}" + (f", until {body.expires_on}" if body.expires_on else ""))
+    return {"share_id": share.id, "recipients": len(plan["recipients"]), "excluded": len(plan["excluded"])}
+
+
+@app.post("/api/admin/file-shares/{share_id}/revoke")
+def admin_revoke_share(share_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """End one share for all its recipients. Other shares of the same file stay."""
+    share = db.query(FileShareDB).filter(FileShareDB.id == share_id).first()
+    if not share:
+        raise HTTPException(status_code=404, detail="Share not found.")
+    if share.revoked_at:
+        return {"message": "This share has already ended."}
+    share.revoked_at = datetime.now(timezone.utc).isoformat()
+    people = {r[0]: r[1] for r in db.query(UserDB.id, UserDB.username).join(FileShareRecipientDB, FileShareRecipientDB.user_id == UserDB.id)
+              .filter(FileShareRecipientDB.share_id == share_id)}
+    db.commit()
+    for uid, name in people.items():
+        _log_activity(uid, name, "admin.file_unshare", actor=admin.username, ref_id=share.file_id, details=f"share #{share_id} ended")
+        _stop_jobs_without_access(uid)
+    return {"message": "Share ended.", "users": len(people)}
+
+
+@app.delete("/api/admin/files/{file_id}/recipients/{user_id}")
+def admin_remove_file_recipient(file_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """End every share of this file for one person (direct, through groups and through "all users")."""
+    _find_file(db, file_id)
+    username = _find_user(db, user_id).username
+    share_ids = [r[0] for r in db.query(FileShareDB.id).filter(FileShareDB.file_id == file_id)]
+    removed = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.share_id.in_(share_ids), FileShareRecipientDB.user_id == user_id).delete(
+        synchronize_session=False) if share_ids else 0
+    db.commit()
+    if not removed:
+        raise HTTPException(status_code=404, detail="This user has no share of this file.")
+    _log_activity(user_id, username, "admin.file_unshare", actor=admin.username, ref_id=file_id, details="all shares of this file ended for this user")
+    _stop_jobs_without_access(user_id)
+    return {"message": f"@{username} can no longer use this file."}
+
+
+# =======================================================
+# TASKS: the admin gives users work on a text (entities and/or a translation), checks it, and approves it or sends it back
+# =======================================================
+TASK_MAX_CHARS = 100_000            # a person checks a task by hand; a longer text is split into several tasks
+TASK_MAX_ENTITIES = 20_000
+TASK_KINDS = ("ner", "translate", "both")
+TASK_STATES = ("assigned", "in_progress", "submitted", "returned", "approved")
+TASK_WORKABLE = ("assigned", "in_progress", "returned")
+_TASK_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,19}$")
+_STATE_REASONS = {"pending": "Waiting for approval", "disabled": "Disabled", "expired": "Rented ID expired", "suspended": "Rented ID suspended",
+                  "revoked": "Rented ID revoked"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _task_needs(kind: str) -> set:
+    """What an account needs to work on a task of this kind. A task gives no permission of its own."""
+    need = {"tasks.work", "annotations.save"}
+    if kind in ("ner", "both"):
+        need.add("ner.run")
+    if kind in ("translate", "both"):
+        need.add("translate.run")
+    return need
+
+
+class TaskCreate(BaseModel):
+    title:          str
+    instructions:   str = ""
+    kind:           str = "ner"
+    source_lang:    str = "auto"
+    target_lang:    Optional[str] = None
+    text:           Optional[str] = None
+    shared_file_id: Optional[int] = None
+    due_on:         Optional[str] = None
+
+
+class TaskUpdate(BaseModel):
+    title:        Optional[str] = None
+    instructions: Optional[str] = None
+    due_on:       Optional[str] = None            # "" removes the last day
+
+
+class TaskAssignBody(BaseModel):
+    user_ids:    List[int] = []
+    group_ids:   List[int] = []
+    all_users:   bool = False
+    fingerprint: Optional[str] = None
+
+
+class TaskDraft(BaseModel):
+    version:     int
+    translation: Optional[str] = None
+    entities:    Optional[List[dict]] = None
+
+
+class TaskSubmit(BaseModel):
+    version: int
+
+
+class TaskReview(BaseModel):
+    comment: str = ""
+
+
+def _task_out(t: TaskDB) -> dict:
+    return {"id": t.id, "title": t.title, "instructions": t.instructions, "kind": t.kind, "source_lang": t.source_lang, "target_lang": t.target_lang,
+            "chars": t.chars, "shared_file_id": t.shared_file_id, "due_on": t.due_on, "due_at": t.due_at, "created_at": t.created_at,
+            "cancelled_at": t.cancelled_at}
+
+
+def _task_job(assignment_id: int) -> Optional[dict]:
+    """The analysis running for this task now, if any."""
+    with JOBS_LOCK:
+        for j in JOBS.values():
+            if j.get("task_assignment_id") == assignment_id and j["status"] in ACTIVE_JOB_STATES:
+                return {k: j.get(k) for k in ("id", "status", "stage", "progress")}
+    return None
+
+
+def _assignment_out(a: TaskAssignmentDB, t: TaskDB, work: bool = False, task: bool = True) -> dict:
+    entities = json.loads(a.draft_entities) if a.draft_entities else None
+    out = {"id": a.id, "status": a.status, "late": bool(a.late), "via": a.via,
+           "overdue": bool(t.due_at and a.status in TASK_WORKABLE and _utc_now() > t.due_at),
+           "assigned_at": a.assigned_at, "started_at": a.started_at, "saved_at": a.saved_at, "submitted_at": a.submitted_at,
+           "reviewed_at": a.reviewed_at, "review_comment": a.review_comment, "annotation_id": a.annotation_id, "version": a.draft_version or 0,
+           "entity_count": len(entities) if entities is not None else None, "translation_chars": len(a.draft_translation or ""),
+           "job": _task_job(a.id)}
+    if task:
+        out["task"] = _task_out(t)
+    if work:
+        out["entities"] = entities
+        out["translation"] = a.draft_translation
+    return out
+
+
+def _clean_task_entities(text: str, items: list) -> list:
+    """Check entities sent by the user against the task text. One without a place is put at the first occurrence of its word that is not
+    taken yet."""
+    if len(items) > TASK_MAX_ENTITIES:
+        raise HTTPException(status_code=413, detail=f"A task can have at most {TASK_MAX_ENTITIES:,} entities.")
+    out, taken = [], set()
+    placed = lambda e: type(e.get("start")) is int and type(e.get("end")) is int     # noqa: E731
+    for e in sorted(items, key=lambda e: not placed(e)):     # entities with a place first, so a new one does not take their place
+        word, label = e.get("word"), e.get("entity_group")
+        if not isinstance(word, str) or not word.strip() or len(word) > 200:
+            raise HTTPException(status_code=400, detail="Each entity needs a word of 1-200 characters.")
+        if not isinstance(label, str) or not _TASK_LABEL_RE.match(label):
+            raise HTTPException(status_code=400, detail="A label has 1-20 letters, digits, _ or - and starts with a letter (for example PER).")
+        if placed(e):
+            start, end = e["start"], e["end"]
+            if not 0 <= start < end <= len(text) or text[start:end] != word:
+                raise HTTPException(status_code=400, detail=f"'{word[:40]}' is not at the given place in the task text.")
+        else:
+            start = text.find(word)
+            while start != -1 and (start, start + len(word)) in taken:
+                start = text.find(word, start + 1)
+            if start == -1:
+                raise HTTPException(status_code=400, detail=f"'{word[:40]}' is not in the task text, or every place of it is already marked.")
+            end = start + len(word)
+        item = {"word": word, "entity_group": label, "start": start, "end": end}
+        score = e.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            item["score"] = round(float(score), 4)
+        else:
+            item["manual"] = True
+        taken.add((start, end))
+        out.append(item)
+    return sorted(out, key=lambda x: (x["start"], x["end"]))
+
+
+def _task_job_finished(job: dict, annotation_id: int, translated: Optional[str], entities: Optional[list]) -> bool:
+    """A task's analysis finished: its result becomes the user's draft, unless the work was submitted or removed meanwhile."""
+    db = SessionLocal()
+    try:
+        a = db.get(TaskAssignmentDB, job["task_assignment_id"])
+        if a is None or a.user_id != job["user_id"] or a.status not in TASK_WORKABLE:
+            return False
+        if translated is not None:
+            a.draft_translation = translated
+        if entities is not None:
+            a.draft_entities = json.dumps([{k: e[k] for k in ("word", "entity_group", "start", "end", "score") if k in e}
+                                           for e in entities[:TASK_MAX_ENTITIES]], ensure_ascii=False)
+        a.job_id, a.annotation_id = job["id"], annotation_id
+        a.draft_version = (a.draft_version or 0) + 1
+        a.saved_at = _utc_now()
+        a.started_at = a.started_at or a.saved_at
+        if a.status == "assigned":
+            a.status = "in_progress"
+        db.commit()
+        return True
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not put a task result into the task ({type(e).__name__})")
+        return False
+    finally:
+        db.close()
+
+
+# ── what users see ──────────────────────────────────────────────────────────
+def _my_assignment(db: Session, user: UserDB, assignment_id: int) -> tuple:
+    """(assignment, task) if it is this user's and the task is not cancelled. The account must still allow the work."""
+    a = db.get(TaskAssignmentDB, assignment_id)
+    t = db.get(TaskDB, a.task_id) if a else None
+    if a is None or a.user_id != user.id or t is None or t.cancelled_at:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    _check_permissions(user, *_task_needs(t.kind))
+    return a, t
+
+
+@app.get("/api/tasks")
+def list_my_tasks(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    """The user's tasks: work sent back first, then open work, then submitted and approved work."""
+    rows = (db.query(TaskAssignmentDB, TaskDB).join(TaskDB, TaskDB.id == TaskAssignmentDB.task_id)
+            .filter(TaskAssignmentDB.user_id == current_user.id, TaskDB.cancelled_at.is_(None)).order_by(TaskAssignmentDB.id.desc()).all())
+    order = {"returned": 0, "assigned": 1, "in_progress": 1, "submitted": 2, "approved": 3}
+    return {"tasks": sorted((_assignment_out(a, t) for a, t in rows), key=lambda x: order.get(x["status"], 9))}
+
+
+@app.get("/api/tasks/{assignment_id}")
+def get_my_task(assignment_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    a, t = _my_assignment(db, current_user, assignment_id)
+    return _assignment_out(a, t, work=True)
+
+
+@app.get("/api/tasks/{assignment_id}/text")
+def read_my_task_text(assignment_id: int, page: int = 1, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    """The task text in pages, while the task is open. After approval the result is in the user's History."""
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status == "approved":
+        raise HTTPException(status_code=403, detail="This task is approved and closed. Its result is in your History.")
+    pages = max(1, -(-len(t.text) // SHARED_PAGE_CHARS))
+    page = max(1, min(page, pages))
+    if page == 1:
+        _log_activity(current_user.id, current_user.username, "task.view", ref_id=t.id)
+    return {"page": page, "pages": pages, "chars": len(t.text), "page_chars": SHARED_PAGE_CHARS,
+            "text": t.text[(page - 1) * SHARED_PAGE_CHARS: page * SHARED_PAGE_CHARS]}
+
+
+@app.post("/api/tasks/{assignment_id}/run", status_code=202)
+def run_my_task(assignment_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work", "annotations.save"))):
+    """Analyse the task text as the task says (kind and languages). Usage counts like any analysis; the result also goes to the History."""
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status not in TASK_WORKABLE:
+        raise HTTPException(status_code=409, detail="This task was submitted. It can be changed only if the admin sends it back.")
+    doc_id = uuid.uuid4().hex
+    meta = {"user_id": current_user.id, "filename": f"Task: {t.title}"[:200], "size": len(t.text.encode("utf-8")), "chars": t.chars, "info": {}}
+    try:
+        with open(DOC_DIR / f"{doc_id}.txt", "w", encoding="utf-8", newline="") as out:      # exactly the task text: entity places refer to it
+            out.write(t.text)
+        (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+        started = _start_document_job(current_user, doc_id, meta, DocumentAnalyzeRequest(source_lang=t.source_lang, target_lang=t.target_lang or "fr",
+                                                                                          mode=t.kind), task_assignment_id=a.id)
+    except Exception:
+        for ext in (".txt", ".json"):
+            (DOC_DIR / f"{doc_id}{ext}").unlink(missing_ok=True)
+        raise
+    db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id).update(
+        {TaskAssignmentDB.job_id: started["job_id"], TaskAssignmentDB.started_at: a.started_at or _utc_now(),
+         TaskAssignmentDB.status: "in_progress" if a.status == "assigned" else a.status}, synchronize_session=False)
+    db.commit()
+    _log_activity(current_user.id, current_user.username, "task.run", ref_id=t.id, chars=t.chars)
+    return started
+
+
+@app.put("/api/tasks/{assignment_id}/draft")
+def save_my_task(assignment_id: int, body: TaskDraft, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    """Save the user's corrections. The version must be the one the page loaded, so an older window cannot overwrite newer work."""
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status not in TASK_WORKABLE:
+        raise HTTPException(status_code=409, detail="This task was submitted. It can be changed only if the admin sends it back.")
+    if _task_job(a.id):
+        raise HTTPException(status_code=409, detail="Wait until the analysis is finished.")
+    values = {}
+    if body.translation is not None:
+        if t.kind == "ner":
+            raise HTTPException(status_code=400, detail="This task has no translation.")
+        if len(body.translation) > 4 * TASK_MAX_CHARS:
+            raise HTTPException(status_code=413, detail="The translation is too long.")
+        values[TaskAssignmentDB.draft_translation] = body.translation
+    if body.entities is not None:
+        if t.kind == "translate":
+            raise HTTPException(status_code=400, detail="This task has no entities.")
+        values[TaskAssignmentDB.draft_entities] = json.dumps(_clean_task_entities(t.text, body.entities), ensure_ascii=False)
+    if not values:
+        raise HTTPException(status_code=400, detail="Nothing to save.")
+    now = _utc_now()
+    values.update({TaskAssignmentDB.draft_version: TaskAssignmentDB.draft_version + 1, TaskAssignmentDB.saved_at: now,
+                   TaskAssignmentDB.started_at: a.started_at or now, TaskAssignmentDB.status: "in_progress" if a.status == "assigned" else a.status})
+    changed = db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id, TaskAssignmentDB.draft_version == body.version,
+                                                TaskAssignmentDB.status == a.status).update(values, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Your work changed in the meantime (another window, or an analysis finished). Please reload the task.")
+    _log_activity(current_user.id, current_user.username, "task.save", ref_id=t.id)
+    db.refresh(a)
+    return _assignment_out(a, t, work=True)
+
+
+@app.post("/api/tasks/{assignment_id}/submit")
+def submit_my_task(assignment_id: int, body: TaskSubmit, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status not in TASK_WORKABLE:
+        raise HTTPException(status_code=409, detail="This task was already submitted.")
+    if _task_job(a.id):
+        raise HTTPException(status_code=409, detail="Wait until the analysis is finished.")
+    if (t.kind in ("ner", "both") and a.draft_entities is None) or (t.kind in ("translate", "both") and not (a.draft_translation or "").strip()):
+        raise HTTPException(status_code=400, detail="Run the task first (or add your work), then submit it.")
+    now = _utc_now()
+    late = bool(t.due_at and now > t.due_at)
+    changed = db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id, TaskAssignmentDB.draft_version == body.version,
+                                                TaskAssignmentDB.status.in_(TASK_WORKABLE)).update(
+        {TaskAssignmentDB.status: "submitted", TaskAssignmentDB.submitted_at: now, TaskAssignmentDB.late: late}, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Your work changed in the meantime (another window, or an analysis finished). Please reload the task.")
+    _log_activity(current_user.id, current_user.username, "task.submit", ref_id=t.id, details="late" if late else None)
+    return {"status": "submitted", "late": late}
+
+
+# ── the admin's side ────────────────────────────────────────────────────────
+def _find_task(db: Session, task_id: int) -> TaskDB:
+    t = db.get(TaskDB, task_id)
+    if t is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return t
+
+
+def _find_assignment(db: Session, assignment_id: int) -> tuple:
+    a = db.get(TaskAssignmentDB, assignment_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail="This user does not have this task.")
+    return a, db.get(TaskDB, a.task_id), db.get(UserDB, a.user_id)
+
+
+@app.get("/api/admin/tasks")
+def admin_list_tasks(search: str = "", db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    q = db.query(TaskDB)
+    if search.strip():
+        q = q.filter(func.lower(TaskDB.title).like(f"%{search.strip().lower()}%"))
+    tasks = q.order_by(TaskDB.id.desc()).all()
+    counts: dict = {}
+    for tid, state, late, n in (db.query(TaskAssignmentDB.task_id, TaskAssignmentDB.status, TaskAssignmentDB.late, func.count(TaskAssignmentDB.id))
+                                .group_by(TaskAssignmentDB.task_id, TaskAssignmentDB.status, TaskAssignmentDB.late).all()):
+        c = counts.setdefault(tid, {**{s: 0 for s in TASK_STATES}, "late": 0, "total": 0})
+        c[state] = c.get(state, 0) + n
+        c["total"] += n
+        c["late"] += n if late else 0
+    empty = {**{s: 0 for s in TASK_STATES}, "late": 0, "total": 0}
+    return {"tasks": [{**_task_out(t), "counts": counts.get(t.id, empty)} for t in tasks], "max_chars": TASK_MAX_CHARS}
+
+
+@app.post("/api/admin/tasks", status_code=201)
+def admin_create_task(body: TaskCreate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    title = " ".join(body.title.split())
+    if not 1 <= len(title) <= 120:
+        raise HTTPException(status_code=400, detail="The title must have 1-120 characters.")
+    instructions = body.instructions.strip()
+    if len(instructions) > 2000:
+        raise HTTPException(status_code=400, detail="The instructions can have at most 2,000 characters.")
+    kind = (body.kind or "").strip().lower()
+    if kind not in TASK_KINDS:
+        raise HTTPException(status_code=400, detail="Choose what to do: ner, translate or both.")
+    target = (body.target_lang or "").strip()[:16] or None
+    if kind != "ner" and not target:
+        raise HTTPException(status_code=400, detail="Choose the language to translate into.")
+    if (body.text is None) == (body.shared_file_id is None):
+        raise HTTPException(status_code=400, detail="Give the task a text, or choose a file from the library (not both).")
+    if body.shared_file_id is not None:
+        f = _find_file(db, body.shared_file_id)
+        if not f.has_text:
+            raise HTTPException(status_code=400, detail="No text could be read from this file, so it cannot be a task.")
+        try:
+            text = _file_paths(f)[1].read_text(encoding="utf-8")
+        except OSError:
+            raise HTTPException(status_code=410, detail="The stored file is missing.")
+    else:
+        text = body.text
+    text = text.replace("\r\n", "\n").replace("\r", "\n")       # one kind of line end, so entity places stay right
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="The task text is empty.")
+    if len(text) > TASK_MAX_CHARS:
+        raise HTTPException(status_code=413, detail=f"The text has {len(text):,} characters; a task can have at most {TASK_MAX_CHARS:,}. "
+                                                    "Split it into several tasks.")
+    due_at = _last_day_utc(body.due_on, "the last day")
+    t = TaskDB(title=title, instructions=instructions or None, kind=kind, source_lang=(body.source_lang or "auto").strip()[:16] or "auto",
+               target_lang=target if kind != "ner" else None, text=text, chars=len(text), shared_file_id=body.shared_file_id,
+               due_on=body.due_on.strip() if due_at else None, due_at=due_at, created_by=admin.username, created_at=_utc_now())
+    db.add(t)
+    db.commit()
+    db.refresh(t)
+    _log_activity(admin.id, admin.username, "admin.task_create", ref_id=t.id, chars=t.chars)
+    return _task_out(t)
+
+
+@app.get("/api/admin/tasks/{task_id}")
+def admin_task_details(task_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    t = _find_task(db, task_id)
+    rows = (db.query(TaskAssignmentDB, UserDB).join(UserDB, UserDB.id == TaskAssignmentDB.user_id)
+            .filter(TaskAssignmentDB.task_id == task_id).all())
+    people = [{**_assignment_out(a, t, task=False), "user_id": u.id, "username": u.username} for a, u in rows]
+    return {**_task_out(t), "created_by": t.created_by, "text_preview": t.text[:1000],
+            "assignments": sorted(people, key=lambda x: x["username"].lower())}
+
+
+@app.patch("/api/admin/tasks/{task_id}")
+def admin_update_task(task_id: int, body: TaskUpdate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Title, instructions and the last day can change; the text and the kind cannot (work may have started)."""
+    t = _find_task(db, task_id)
+    if body.title is not None:
+        title = " ".join(body.title.split())
+        if not 1 <= len(title) <= 120:
+            raise HTTPException(status_code=400, detail="The title must have 1-120 characters.")
+        t.title = title
+    if body.instructions is not None:
+        if len(body.instructions.strip()) > 2000:
+            raise HTTPException(status_code=400, detail="The instructions can have at most 2,000 characters.")
+        t.instructions = body.instructions.strip() or None
+    if body.due_on is not None:
+        t.due_at = _last_day_utc(body.due_on, "the last day")
+        t.due_on = body.due_on.strip() if t.due_at else None
+    db.commit()
+    db.refresh(t)
+    _log_activity(admin.id, admin.username, "admin.task_update", ref_id=task_id)
+    return _task_out(t)
+
+
+def _task_people(db: Session, task_id: int) -> list:
+    return db.query(UserDB.id, UserDB.username).join(TaskAssignmentDB, TaskAssignmentDB.user_id == UserDB.id).filter(TaskAssignmentDB.task_id == task_id).all()
+
+
+@app.post("/api/admin/tasks/{task_id}/cancel")
+def admin_cancel_task(task_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Users no longer see the task and running analyses stop. Results already in their History stay."""
+    t = _find_task(db, task_id)
+    if t.cancelled_at:
+        return {"message": "This task was already cancelled."}
+    t.cancelled_at = _utc_now()
+    people = _task_people(db, task_id)
+    db.commit()
+    for uid, name in people:
+        _log_activity(uid, name, "admin.task_cancel", actor=admin.username, ref_id=task_id)
+        _stop_jobs_without_access(uid)
+    return {"message": "Task cancelled.", "users": len(people)}
+
+
+@app.delete("/api/admin/tasks/{task_id}")
+def admin_delete_task(task_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the task and everybody's work on it. Results already in the users' History stay."""
+    t = _find_task(db, task_id)
+    people = _task_people(db, task_id)
+    db.query(TaskAssignmentDB).filter(TaskAssignmentDB.task_id == task_id).delete(synchronize_session=False)
+    db.delete(t)
+    db.commit()
+    _log_activity(admin.id, admin.username, "admin.task_delete", ref_id=task_id, details=f"{len(people)} user(s) had it")
+    for uid, _name in people:
+        _stop_jobs_without_access(uid)
+    return {"message": "Task deleted.", "users": len(people)}
+
+
+def _plan_task(db: Session, t: TaskDB, body: TaskAssignBody) -> dict:
+    """Who would get this task and who cannot, with the reason. The same answer for the same data, so a send can check that nothing
+    changed since the preview."""
+    sources, groups, everyone = _collect_recipients(db, body.user_ids, body.group_ids, body.all_users)
+    have = {r[0] for r in db.query(TaskAssignmentDB.user_id).filter(TaskAssignmentDB.task_id == t.id)}
+    need = _task_needs(t.kind)
+    recipients, excluded = [], []
+    for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
+        u = everyone[uid]
+        if _is_admin(u):
+            if ("user", None) in sources[uid]:
+                excluded.append({"id": uid, "username": u.username, "reason": "The admin cannot have tasks."})
+            continue                                # "all users" and groups never include the admin
+        if uid in have:
+            excluded.append({"id": uid, "username": u.username, "reason": "Already has this task"})
+            continue
+        missing = need - _permissions(u)
+        if missing:
+            reason = _STATE_REASONS.get(_access_state(u)) or (
+                "No permission to work on tasks" if "tasks.work" in missing else
+                "Cannot find entities (account policy)" if "ner.run" in missing else
+                "Cannot translate (account policy)" if "translate.run" in missing else "Cannot save results (account policy)")
+            excluded.append({"id": uid, "username": u.username, "reason": reason})
+            continue
+        via = sorted("chosen" if k == "user" else "all users" if k == "all" else f"group: {groups[g]}" for k, g in sources[uid])
+        recipients.append({"id": uid, "username": u.username, "via": via})
+    digest = hashlib.sha256(json.dumps([t.id, [[r["id"], r["via"]] for r in recipients], [[e["id"], e["reason"]] for e in excluded]]).encode()).hexdigest()
+    return {"recipients": recipients, "excluded": excluded, "fingerprint": digest}
+
+
+@app.post("/api/admin/tasks/{task_id}/assign/preview")
+def admin_preview_task(task_id: int, body: TaskAssignBody, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    return _plan_task(db, _find_task(db, task_id), body)
+
+
+@app.post("/api/admin/tasks/{task_id}/assign", status_code=201)
+def admin_assign_task(task_id: int, body: TaskAssignBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Give the task exactly to the people the preview showed. Each gets their own copy; users who join a group later do not get it."""
+    t = _find_task(db, task_id)
+    if t.cancelled_at:
+        raise HTTPException(status_code=400, detail="This task was cancelled.")
+    plan = _plan_task(db, t, body)
+    if body.fingerprint != plan["fingerprint"]:
+        raise HTTPException(status_code=409, detail="The list of users changed since the preview. Please look at the new preview and send again.")
+    if not plan["recipients"]:
+        raise HTTPException(status_code=400, detail="Nobody in this choice can get the task.")
+    now = _utc_now()
+    for r in plan["recipients"]:
+        db.add(TaskAssignmentDB(task_id=t.id, user_id=r["id"], via=", ".join(r["via"])[:200], status="assigned", draft_version=0, late=False,
+                                assigned_at=now))
+    try:
+        db.commit()
+    except IntegrityError:                          # someone got it from another window in the meantime
+        db.rollback()
+        raise HTTPException(status_code=409, detail="The list of users changed since the preview. Please look at the new preview and send again.")
+    for r in plan["recipients"]:
+        _log_activity(r["id"], r["username"], "admin.task_assign", actor=admin.username, ref_id=t.id,
+                      details=f"task #{t.id}" + (f", last day {t.due_on}" if t.due_on else ""))
+    return {"assigned": len(plan["recipients"]), "excluded": len(plan["excluded"])}
+
+
+@app.get("/api/admin/task-assignments/{assignment_id}")
+def admin_open_task_work(assignment_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """One user's work on a task. Opening it is logged first: if the log row cannot be saved, the work is not shown."""
+    a, t, u = _find_assignment(db, assignment_id)
+    if not _log_activity(u.id, u.username, "admin.task_open", actor=admin.username, ref_id=t.id):
+        raise HTTPException(status_code=503, detail="Opening the work could not be logged, so it is not shown. Please try again.")
+    return {**_assignment_out(a, t, work=True), "user_id": u.id, "username": u.username, "text": t.text}
+
+
+def _review(db: Session, admin: UserDB, assignment_id: int, approve: bool, comment: str) -> dict:
+    a, t, u = _find_assignment(db, assignment_id)
+    comment = comment.strip()
+    if len(comment) > 1000:
+        raise HTTPException(status_code=400, detail="The comment can have at most 1,000 characters.")
+    if not approve and not comment:
+        raise HTTPException(status_code=400, detail="Write what should be changed.")
+    changed = db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id, TaskAssignmentDB.status == "submitted").update(
+        {TaskAssignmentDB.status: "approved" if approve else "returned", TaskAssignmentDB.review_comment: comment or None,
+         TaskAssignmentDB.reviewed_at: _utc_now()}, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Only submitted work can be approved or sent back.")
+    _log_activity(u.id, u.username, "admin.task_approve" if approve else "admin.task_return", actor=admin.username, ref_id=t.id)
+    return {"status": "approved" if approve else "returned"}
+
+
+@app.post("/api/admin/task-assignments/{assignment_id}/approve")
+def admin_approve_task_work(assignment_id: int, body: TaskReview, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Approved work is final: the user cannot change it any more."""
+    return _review(db, admin, assignment_id, True, body.comment)
+
+
+@app.post("/api/admin/task-assignments/{assignment_id}/return")
+def admin_return_task_work(assignment_id: int, body: TaskReview, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Send the work back with a comment; the user changes it and submits it again."""
+    return _review(db, admin, assignment_id, False, body.comment)
+
+
+@app.delete("/api/admin/task-assignments/{assignment_id}")
+def admin_remove_task_user(assignment_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    a, t, u = _find_assignment(db, assignment_id)
+    db.delete(a)
+    db.commit()
+    _log_activity(u.id, u.username, "admin.task_unassign", actor=admin.username, ref_id=t.id)
+    _stop_jobs_without_access(u.id)
+    return {"message": f"@{u.username} no longer has this task."}
+
+
+def _csv_cell(value) -> str:
+    """A spreadsheet must not run a cell as a formula."""
+    s = "" if value is None else str(value)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+@app.get("/api/admin/tasks/{task_id}/export")
+def admin_export_task(task_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Who has the task and how far they are, as CSV (no text)."""
+    t = _find_task(db, task_id)
+    rows = (db.query(TaskAssignmentDB, UserDB).join(UserDB, UserDB.id == TaskAssignmentDB.user_id)
+            .filter(TaskAssignmentDB.task_id == task_id).order_by(func.lower(UserDB.username)).all())
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["username", "status", "late", "assigned_at", "started_at", "submitted_at", "reviewed_at", "entities", "translation_chars", "review_comment"])
+    for a, u in rows:
+        info = _assignment_out(a, t, task=False)
+        w.writerow([_csv_cell(v) for v in (u.username, a.status, "yes" if a.late else "no", a.assigned_at, a.started_at, a.submitted_at, a.reviewed_at,
+                                           info["entity_count"], info["translation_chars"], a.review_comment)])
+    _log_activity(admin.id, admin.username, "admin.task_export", ref_id=task_id)
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": f"attachment; filename=task-{task_id}.csv", "X-Content-Type-Options": "nosniff"})
+
+
+# =======================================================
+# SHARED ANNOTATIONS: the admin shares a copy of saved work, or of approved task work, as a read-only example
+# =======================================================
+SHARED_ENTITIES_PAGE = 50
+
+
+class SharedAnnotationCreate(BaseModel):
+    annotation_id:      Optional[int] = None
+    task_assignment_id: Optional[int] = None
+    title:              str = ""
+    note:               str = ""
+    show_author:        bool = False
+
+
+class SharedAnnotationUpdate(BaseModel):
+    title:       Optional[str] = None
+    note:        Optional[str] = None
+    show_author: Optional[bool] = None
+
+
+class AnnotationShareBody(BaseModel):
+    user_ids:    List[int] = []
+    group_ids:   List[int] = []
+    all_users:   bool = False
+    can_copy:    bool = False
+    expires_on:  Optional[str] = None
+    fingerprint: Optional[str] = None
+
+
+def _active_annotation_shares(db: Session, user_id: int, item_id: Optional[int] = None):
+    now = _utc_now()
+    q = (db.query(AnnotationShareDB).join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.share_id == AnnotationShareDB.id)
+         .filter(AnnotationShareRecipientDB.user_id == user_id, AnnotationShareDB.revoked_at.is_(None),
+                 or_(AnnotationShareDB.expires_at.is_(None), AnnotationShareDB.expires_at > now)))
+    if item_id is not None:
+        q = q.filter(AnnotationShareDB.item_id == item_id)
+    return q.distinct().all()
+
+
+def _annotation_access(db: Session, user: UserDB, item_id: int) -> Optional[dict]:
+    """What this user may do with this shared annotation now: the account must see shared items AND a share must be active."""
+    perms = _permissions(user)
+    if "shared.view" not in perms:
+        return None
+    shares = _active_annotation_shares(db, user.id, item_id)
+    if not shares:
+        return None
+    ends = [s.expires_at for s in shares]
+    return {"copy": any(s.can_copy for s in shares) and "annotations.save" in perms,
+            "expires_at": None if None in ends else max(ends), "shared_at": max(s.created_at for s in shares)}
+
+
+def _shared_item_for(db: Session, user: UserDB, item_id: int) -> tuple:
+    item = db.get(SharedAnnotationDB, item_id)
+    access = _annotation_access(db, user, item_id) if item else None
+    if not access:
+        raise HTTPException(status_code=404, detail="Not found.")
+    return item, access
+
+
+def _item_out(db: Session, item: SharedAnnotationDB, admin_view: bool = False) -> dict:
+    owner = db.get(UserDB, item.owner_id) if item.owner_id is not None and (admin_view or item.show_author) else None
+    out = {"id": item.id, "title": item.title, "note": item.note, "chars": item.chars, "entity_count": item.entity_count,
+           "source_lang": item.source_lang, "target_lang": item.target_lang, "has_translation": bool(item.translated_text),
+           "author": owner.username if owner and (admin_view or item.show_author) else None, "created_at": item.created_at}
+    if admin_view:
+        out.update({"show_author": item.show_author, "source": item.source})
+    return out
+
+
+def _page(text: str, page: int, size: int) -> tuple:
+    pages = max(1, -(-len(text) // size))
+    page = max(1, min(page, pages))
+    return text[(page - 1) * size: page * size], page, pages
+
+
+# ── what users see ──────────────────────────────────────────────────────────
+@app.get("/api/shared/annotations")
+def list_shared_annotations(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view"))):
+    """Annotations shared with this user. Other recipients are never shown; the author only if the admin chose it."""
+    ids = {s.item_id for s in _active_annotation_shares(db, current_user.id)}
+    copied = {r[0] for r in db.query(AnnotationCopyDB.item_id).filter(AnnotationCopyDB.user_id == current_user.id)}
+    out = []
+    for item in db.query(SharedAnnotationDB).filter(SharedAnnotationDB.id.in_(ids)).all() if ids else []:
+        access = _annotation_access(db, current_user, item.id)
+        if access:
+            out.append({**_item_out(db, item), "can_copy": access["copy"], "copied": item.id in copied,
+                        "expires_at": access["expires_at"], "shared_at": access["shared_at"]})
+    return {"items": sorted(out, key=lambda x: x["shared_at"], reverse=True)}
+
+
+@app.get("/api/shared/annotations/{item_id}")
+def read_shared_annotation(item_id: int, page: int = 1, tpage: int = 1, epage: int = 1, db: Session = Depends(get_db),
+                           current_user: UserDB = Depends(require_permission("shared.view"))):
+    """The text, the translation and the entities, each in pages."""
+    item, access = _shared_item_for(db, current_user, item_id)
+    text, page, pages = _page(item.original_text, page, SHARED_PAGE_CHARS)
+    translation, tpage, tpages = _page(item.translated_text or "", tpage, SHARED_PAGE_CHARS)
+    entities = json.loads(item.entities or "[]")
+    epages = max(1, -(-len(entities) // SHARED_ENTITIES_PAGE))
+    epage = max(1, min(epage, epages))
+    if page == tpage == epage == 1:
+        _log_activity(current_user.id, current_user.username, "shared.annotation_view", ref_id=item.id)
+    return {**_item_out(db, item), "can_copy": access["copy"], "page": page, "pages": pages, "text": text,
+            "tpage": tpage, "tpages": tpages, "tchars": len(item.translated_text or ""), "translation": translation, "epage": epage, "epages": epages,
+            "entities": entities[(epage - 1) * SHARED_ENTITIES_PAGE: epage * SHARED_ENTITIES_PAGE]}
+
+
+@app.post("/api/shared/annotations/{item_id}/copy", status_code=201)
+def copy_shared_annotation(item_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view", "annotations.save"))):
+    """Copy a shared annotation into the user's own History, once, if the share allows it. It is not an analysis, so it uses no rental usage."""
+    item, access = _shared_item_for(db, current_user, item_id)
+    if not access["copy"]:
+        raise HTTPException(status_code=403, detail="This item may not be copied. Please contact the administrator.")
+    db.add(AnnotationCopyDB(item_id=item.id, user_id=current_user.id, created_at=_utc_now()))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="You already copied this into your History.")
+    try:
+        row, _ = _store_annotation(db, current_user.id, item.original_text, item.translated_text, json.loads(item.entities or "[]"),
+                                   item.source_lang or "en", item.target_lang or "fr", f"Shared: {item.title}"[:255])
+    except Exception:
+        db.rollback()
+        db.query(AnnotationCopyDB).filter(AnnotationCopyDB.item_id == item.id, AnnotationCopyDB.user_id == current_user.id).delete(synchronize_session=False)
+        db.commit()
+        raise
+    db.query(AnnotationCopyDB).filter(AnnotationCopyDB.item_id == item.id, AnnotationCopyDB.user_id == current_user.id).update(
+        {AnnotationCopyDB.annotation_id: row.id}, synchronize_session=False)
+    db.commit()
+    _log_activity(current_user.id, current_user.username, "shared.annotation_copy", ref_id=item.id, chars=item.chars)
+    return {"annotation_id": row.id}
+
+
+@app.get("/api/shared/my-work")
+def my_shared_work(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("annotations.view"))):
+    """The user's own work that the admin shares now, and with how many people (never who)."""
+    now = _utc_now()
+    rows = (db.query(SharedAnnotationDB.id, SharedAnnotationDB.source, func.count(func.distinct(AnnotationShareRecipientDB.user_id)),
+                     func.min(AnnotationShareDB.created_at))
+            .join(AnnotationShareDB, AnnotationShareDB.item_id == SharedAnnotationDB.id)
+            .join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.share_id == AnnotationShareDB.id)
+            .filter(SharedAnnotationDB.owner_id == current_user.id, AnnotationShareDB.revoked_at.is_(None),
+                    or_(AnnotationShareDB.expires_at.is_(None), AnnotationShareDB.expires_at > now))
+            .group_by(SharedAnnotationDB.id, SharedAnnotationDB.source).all())
+    return {"items": [{"source": source, "users": int(n), "since": since} for _id, source, n, since in rows if n]}
+
+
+# ── the admin's side ────────────────────────────────────────────────────────
+def _find_item(db: Session, item_id: int) -> SharedAnnotationDB:
+    item = db.get(SharedAnnotationDB, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Shared annotation not found.")
+    return item
+
+
+def _clean_title(value: str, fallback: str) -> str:
+    title = " ".join((value or "").split()) or fallback
+    if len(title) > 120:
+        raise HTTPException(status_code=400, detail="The title can have at most 120 characters.")
+    return title
+
+
+@app.get("/api/admin/shared-annotations")
+def admin_list_shared_annotations(db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    now = _utc_now()
+    reach = dict(db.query(AnnotationShareDB.item_id, func.count(func.distinct(AnnotationShareRecipientDB.user_id)))
+                 .join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.share_id == AnnotationShareDB.id)
+                 .filter(AnnotationShareDB.revoked_at.is_(None), or_(AnnotationShareDB.expires_at.is_(None), AnnotationShareDB.expires_at > now))
+                 .group_by(AnnotationShareDB.item_id).all())
+    items = db.query(SharedAnnotationDB).order_by(SharedAnnotationDB.id.desc()).all()
+    return {"items": [{**_item_out(db, i, admin_view=True), "recipients": int(reach.get(i.id, 0))} for i in items]}
+
+
+@app.post("/api/admin/shared-annotations", status_code=201)
+def admin_make_shared_annotation(body: SharedAnnotationCreate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Take a copy of saved work, or of approved task work, to share. Taking it is logged first on the author's account."""
+    if (body.annotation_id is None) == (body.task_assignment_id is None):
+        raise HTTPException(status_code=400, detail="Choose saved work or task work (one of them).")
+    if len(body.note.strip()) > 500:
+        raise HTTPException(status_code=400, detail="The note can have at most 500 characters.")
+    if body.annotation_id is not None:
+        row = db.get(AnnotationDB, body.annotation_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Annotation not found")
+        try:
+            doc = ner_collection.find_one({"annotation_id": row.id})
+        except PyMongoError as e:
+            logger.error(f"MongoDB read failed ({type(e).__name__})")
+            raise HTTPException(status_code=503, detail="NER store unavailable.")
+        entities = (doc or {}).get("ner_tags") or []
+        owner_id, source = row.user_id, f"saved work #{row.id}"
+        original, translated, src, tgt = row.original_text or "", row.translated_text, row.source_lang, row.target_lang
+    else:
+        a, t, _u = _find_assignment(db, body.task_assignment_id)
+        if a.status != "approved":
+            raise HTTPException(status_code=400, detail="Only approved task work can be shared.")
+        entities = json.loads(a.draft_entities or "[]")
+        owner_id, source = a.user_id, f"task: {t.title}"[:160]
+        original, translated, src, tgt = t.text, a.draft_translation, t.source_lang, t.target_lang
+    if not original.strip():
+        raise HTTPException(status_code=400, detail="This work has no text.")
+    owner = db.get(UserDB, owner_id) if owner_id is not None else None
+    title = _clean_title(body.title, "Shared example")
+    # logged first, before this session writes anything (SQLite has one writer at a time, and the log uses its own connection)
+    if not _log_activity(owner.id if owner else None, owner.username if owner else "unknown", "admin.annotation_snapshot", actor=admin.username,
+                         ref_id=body.annotation_id if body.annotation_id is not None else f"task-work-{body.task_assignment_id}", details=source):
+        raise HTTPException(status_code=503, detail="This could not be logged, so nothing was copied. Please try again.")
+    item = SharedAnnotationDB(owner_id=owner_id, source=source, source_annotation_id=body.annotation_id, title=title,
+                              note=body.note.strip() or None, show_author=body.show_author, original_text=original, translated_text=translated,
+                              entities=json.dumps(entities, ensure_ascii=False), entity_count=len(entities), source_lang=src, target_lang=tgt,
+                              chars=len(original), created_by=admin.username, created_at=_utc_now())
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return {**_item_out(db, item, admin_view=True), "recipients": 0}
+
+
+@app.get("/api/admin/shared-annotations/{item_id}")
+def admin_shared_annotation_details(item_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    item = _find_item(db, item_id)
+    shares = db.query(AnnotationShareDB).filter(AnnotationShareDB.item_id == item_id).order_by(AnnotationShareDB.id.desc()).all()
+    rows = (db.query(AnnotationShareRecipientDB, UserDB).join(UserDB, UserDB.id == AnnotationShareRecipientDB.user_id)
+            .filter(AnnotationShareRecipientDB.share_id.in_([s.id for s in shares])).all()) if shares else []
+    groups = {g.id: g.name for g in db.query(UserGroupDB).all()}
+    people: dict = {}
+    for r, u in rows:
+        entry = people.setdefault(u.id, {"user": u, "via": set()})
+        entry["via"].add("all users" if r.source_key == "all" else "chosen" if r.source_key == "user" else f"group: {groups.get(r.group_id, '(deleted)')}")
+    recipients = []
+    for uid, entry in people.items():
+        access = _annotation_access(db, entry["user"], item_id)
+        recipients.append({"id": uid, "username": entry["user"].username, "via": sorted(entry["via"]), "can_view": bool(access),
+                           "can_copy": bool(access and access["copy"])})
+    now = _utc_now()
+    return {**_item_out(db, item, admin_view=True), "preview": item.original_text[:300],
+            "shares": [{"id": s.id, "can_copy": s.can_copy, "expires_at": s.expires_at, "recipient_count": s.recipient_count, "created_by": s.created_by,
+                        "created_at": s.created_at, "revoked_at": s.revoked_at,
+                        "active": s.revoked_at is None and (s.expires_at is None or s.expires_at > now)} for s in shares],
+            "recipients": sorted(recipients, key=lambda x: x["username"].lower())}
+
+
+@app.patch("/api/admin/shared-annotations/{item_id}")
+def admin_update_shared_annotation(item_id: int, body: SharedAnnotationUpdate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Title, note and whether the author's name is shown. The copied work itself never changes."""
+    item = _find_item(db, item_id)
+    if body.title is not None:
+        item.title = _clean_title(body.title, item.title)
+    if body.note is not None:
+        if len(body.note.strip()) > 500:
+            raise HTTPException(status_code=400, detail="The note can have at most 500 characters.")
+        item.note = body.note.strip() or None
+    if body.show_author is not None:
+        item.show_author = body.show_author
+    db.commit()
+    db.refresh(item)
+    _log_activity(admin.id, admin.username, "admin.annotation_update", ref_id=item_id)
+    return _item_out(db, item, admin_view=True)
+
+
+def _delete_items(db: Session, item_ids: list) -> set:
+    """Delete shared annotations with their shares (not the copies users made into their History). Returns the users who lost access."""
+    if not item_ids:
+        return set()
+    share_ids = [r[0] for r in db.query(AnnotationShareDB.id).filter(AnnotationShareDB.item_id.in_(item_ids))]
+    affected = set()
+    if share_ids:
+        affected = {r[0] for r in db.query(AnnotationShareRecipientDB.user_id).filter(AnnotationShareRecipientDB.share_id.in_(share_ids))}
+        db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.share_id.in_(share_ids)).delete(synchronize_session=False)
+        db.query(AnnotationShareDB).filter(AnnotationShareDB.id.in_(share_ids)).delete(synchronize_session=False)
+    db.query(AnnotationCopyDB).filter(AnnotationCopyDB.item_id.in_(item_ids)).delete(synchronize_session=False)
+    db.query(SharedAnnotationDB).filter(SharedAnnotationDB.id.in_(item_ids)).delete(synchronize_session=False)
+    return affected
+
+
+@app.delete("/api/admin/shared-annotations/{item_id}")
+def admin_delete_shared_annotation(item_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the copy and every share of it. Copies users made into their History stay; the original work is not touched."""
+    _find_item(db, item_id)
+    affected = _delete_items(db, [item_id])
+    db.commit()
+    _log_activity(admin.id, admin.username, "admin.annotation_delete", ref_id=item_id, details=f"{len(affected)} user(s) lost access")
+    return {"message": "Deleted.", "users_lost_access": len(affected)}
+
+
+def _plan_annotation_share(db: Session, item: SharedAnnotationDB, body: AnnotationShareBody) -> dict:
+    """As _plan_share for files: who gets it, who cannot (and why), who can only view."""
+    sources, groups, everyone = _collect_recipients(db, body.user_ids, body.group_ids, body.all_users)
+    expires_at = _last_day_utc(body.expires_on, "the last day of access")
+    recipients, excluded, limited = [], [], []
+    for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
+        u = everyone[uid]
+        if _is_admin(u):
+            if ("user", None) in sources[uid]:
+                excluded.append({"id": uid, "username": u.username, "reason": "The admin sees everything shared."})
+            continue
+        perms = _permissions(u)
+        if "shared.view" not in perms:
+            excluded.append({"id": uid, "username": u.username, "reason": _STATE_REASONS.get(_access_state(u), "No permission to see shared items")})
+            continue
+        via = sorted("chosen" if k == "user" else "all users" if k == "all" else f"group: {groups[g]}" for k, g in sources[uid])
+        recipients.append({"id": uid, "username": u.username, "via": via, "sources": sorted(sources[uid], key=lambda s: s[0])})
+        if body.can_copy and "annotations.save" not in perms:
+            limited.append({"id": uid, "username": u.username, "reason": "cannot copy (account policy)"})
+    digest = hashlib.sha256(json.dumps(["annotation", item.id, body.can_copy, expires_at, [[r["id"], r["sources"]] for r in recipients],
+                                        [e["id"] for e in excluded]], default=str).encode()).hexdigest()
+    return {"recipients": recipients, "excluded": excluded, "limited": limited, "expires_at": expires_at, "fingerprint": digest}
+
+
+@app.post("/api/admin/shared-annotations/{item_id}/share/preview")
+def admin_preview_annotation_share(item_id: int, body: AnnotationShareBody, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    return _public_plan(_plan_annotation_share(db, _find_item(db, item_id), body))
+
+
+@app.post("/api/admin/shared-annotations/{item_id}/share", status_code=201)
+def admin_share_annotation(item_id: int, body: AnnotationShareBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Send it exactly to the people the preview showed. Users who join later do not get it."""
+    item = _find_item(db, item_id)
+    plan = _plan_annotation_share(db, item, body)
+    if body.fingerprint != plan["fingerprint"]:
+        raise HTTPException(status_code=409, detail="The list of recipients changed since the preview. Please look at the new preview and send again.")
+    if not plan["recipients"]:
+        raise HTTPException(status_code=400, detail="Nobody in this choice can receive it.")
+    now = _utc_now()
+    share = AnnotationShareDB(item_id=item_id, can_copy=body.can_copy, expires_at=plan["expires_at"], recipient_count=len(plan["recipients"]),
+                              created_by=admin.username, created_at=now)
+    db.add(share)
+    db.flush()
+    for r in plan["recipients"]:
+        for key, gid in r["sources"]:
+            db.add(AnnotationShareRecipientDB(share_id=share.id, user_id=r["id"], source_key=key, group_id=gid, added_at=now))
+    db.commit()
+    for r in plan["recipients"]:
+        _log_activity(r["id"], r["username"], "admin.annotation_share", actor=admin.username, ref_id=item_id,
+                      details=f"share #{share.id}: view" + (" + copy" if body.can_copy else "") + (f", until {body.expires_on}" if body.expires_on else ""))
+    return {"share_id": share.id, "recipients": len(plan["recipients"]), "excluded": len(plan["excluded"])}
+
+
+@app.post("/api/admin/annotation-shares/{share_id}/revoke")
+def admin_revoke_annotation_share(share_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    share = db.get(AnnotationShareDB, share_id)
+    if share is None:
+        raise HTTPException(status_code=404, detail="Share not found.")
+    if share.revoked_at:
+        return {"message": "This share has already ended."}
+    share.revoked_at = _utc_now()
+    people = {r[0]: r[1] for r in db.query(UserDB.id, UserDB.username).join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.user_id == UserDB.id)
+              .filter(AnnotationShareRecipientDB.share_id == share_id)}
+    db.commit()
+    for uid, name in people.items():
+        _log_activity(uid, name, "admin.annotation_unshare", actor=admin.username, ref_id=share.item_id, details=f"share #{share_id} ended")
+    return {"message": "Share ended.", "users": len(people)}
+
+
+@app.delete("/api/admin/shared-annotations/{item_id}/recipients/{user_id}")
+def admin_remove_annotation_recipient(item_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    _find_item(db, item_id)
+    username = _find_user(db, user_id).username
+    share_ids = [r[0] for r in db.query(AnnotationShareDB.id).filter(AnnotationShareDB.item_id == item_id)]
+    removed = db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.share_id.in_(share_ids),
+                                                          AnnotationShareRecipientDB.user_id == user_id).delete(synchronize_session=False) if share_ids else 0
+    db.commit()
+    if not removed:
+        raise HTTPException(status_code=404, detail="This user has no share of this item.")
+    _log_activity(user_id, username, "admin.annotation_unshare", actor=admin.username, ref_id=item_id, details="all shares of this item ended for this user")
+    return {"message": f"@{username} can no longer see this item."}
+
+
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(
     user_id: int,
@@ -3103,6 +4999,10 @@ def admin_update_user(
         raise HTTPException(status_code=400, detail=ONE_ADMIN_MESSAGE)
     if body.is_active is not None:
         target.is_active = body.is_active
+    if target.is_active is not False:
+        target.disabled_reason = None
+    elif body.disabled_reason is not None:
+        target.disabled_reason = body.disabled_reason.strip()[:300] or None
     if body.role is not None:
         if body.role not in ("user", "admin"):
             raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
@@ -3132,15 +5032,25 @@ def admin_update_user(
 @app.delete("/api/admin/users/{user_id}")
 def admin_delete_user(
     user_id: int,
+    confirm_username: str = "",
     db: Session = Depends(get_db),
     admin: UserDB = Depends(require_admin),
 ):
+    """Delete an account and everything it saved. The caller must repeat the exact username. Disabling keeps the data and is the normal choice."""
     if user_id == admin.id:
         raise HTTPException(status_code=400, detail="You cannot delete your own admin account.")
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
+    if confirm_username != target.username:
+        raise HTTPException(status_code=400, detail="Type the exact username to delete this account. Nothing was deleted.")
     ann_ids = [r[0] for r in db.query(AnnotationDB.id).filter(AnnotationDB.user_id == user_id).all()]
+    db.query(GroupMemberDB).filter(GroupMemberDB.user_id == user_id).delete()
+    db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == user_id).delete()
+    db.query(TaskAssignmentDB).filter(TaskAssignmentDB.user_id == user_id).delete()
+    db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.user_id == user_id).delete()
+    db.query(AnnotationCopyDB).filter(AnnotationCopyDB.user_id == user_id).delete()
+    _delete_items(db, [r[0] for r in db.query(SharedAnnotationDB.id).filter(SharedAnnotationDB.owner_id == user_id)])     # their work, shared or not
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()
@@ -3188,6 +5098,7 @@ def admin_grant_or_renew_rent(
 
     target.is_rented = True
     target.is_active = True
+    target.disabled_reason = None
     target.rent_status = "active"
     target.rent_expires_at = new_exp
     if body.plan_name is not None:
@@ -3341,6 +5252,7 @@ def admin_decide_rental_request(
         new_exp = (base_dt + timedelta(days=days)).isoformat()
         target.is_rented = True
         target.is_active = True
+        target.disabled_reason = None
         target.rent_status = "active"
         target.rent_expires_at = new_exp
         target.rent_plan_name = (body.plan_name or req_row.plan_name or f"{days} Days").strip()[:60]
@@ -3395,21 +5307,23 @@ def admin_list_annotations(
     review_status: str = "all",
     user_id: Optional[int] = None,
     limit: int = 50,
+    page: int = 1,
     db: Session = Depends(get_db),
     _admin: UserDB = Depends(require_admin),
 ):
-    limit = max(1, min(limit, 200))
+    limit, page = max(1, min(limit, 200)), max(1, min(page, 1_000_000))
     q = db.query(AnnotationDB)
     if review_status in ("pending", "approved", "rejected"):
         q = q.filter(AnnotationDB.review_status == review_status)
     if user_id is not None:
         q = q.filter(AnnotationDB.user_id == user_id)
-    rows = q.order_by(AnnotationDB.id.desc()).limit(limit).all()
+    count = q.count()
+    rows = q.order_by(AnnotationDB.id.desc()).offset((page - 1) * limit).limit(limit).all()
     uids = list({r.user_id for r in rows if r.user_id is not None})
     users = {u.id: u.username for u in db.query(UserDB).filter(UserDB.id.in_(uids)).all()} if uids else {}
     items = []
     for r in rows:
-        # A short preview only. Opening a user's full text will be a separate, logged action.
+        # A short preview only. Opening the full text is a separate, logged action (admin_open_annotation).
         items.append({
             "id": r.id, "username": users.get(r.user_id, "unknown"),
             "original_text": (r.original_text or "")[:ADMIN_PREVIEW_CHARS],
@@ -3417,4 +5331,23 @@ def admin_list_annotations(
             "source_lang": r.source_lang or "en", "target_lang": r.target_lang or "fr",
             "review_status": r.review_status or "pending",
         })
-    return {"items": items}
+    return {"items": items, "total": count, "page": page, "pages": max(1, (count + limit - 1) // limit)}
+
+
+@app.get("/api/admin/annotations/{annotation_id}")
+def admin_open_annotation(annotation_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """A user's full saved text, read-only. The log row comes first: if it cannot be saved, the text is not shown."""
+    row = db.query(AnnotationDB).filter(AnnotationDB.id == annotation_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Annotation not found")
+    owner = db.query(UserDB).filter(UserDB.id == row.user_id).first() if row.user_id is not None else None
+    try:
+        mongo_doc = ner_collection.find_one({"annotation_id": annotation_id})
+    except PyMongoError as e:
+        logger.error(f"MongoDB read failed ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="NER store unavailable.")
+    username = owner.username if owner else "unknown"
+    out = {**_build_response(row, mongo_doc).model_dump(), "username": username}
+    if not _log_activity(owner.id if owner else None, username, "admin.view_annotation", actor=admin.username, ref_id=annotation_id):
+        raise HTTPException(status_code=503, detail="Opening this text could not be recorded, so it is not shown. Please try again.")
+    return out

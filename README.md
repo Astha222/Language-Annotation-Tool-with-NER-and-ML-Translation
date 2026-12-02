@@ -83,6 +83,7 @@ Everything is set in `backend/.env`; [`backend/.env.example`](backend/.env.examp
 | `AZURE_TRANSLATOR_KEY`, `AZURE_TRANSLATOR_REGION` | Optional Azure AI Translator |
 | `LOCAL_MT_BEAMS` | Offline translation quality/speed (1 = fastest, 4 = best) |
 | `CORS_ORIGINS` | Browser origins allowed to call the API |
+| `FILE_DIR`, `SHARED_FILES_MAX_GB` | Where the files the admin shares are kept (default `backend/shared_files`; back it up with the database) and their total size limit (default 5 GB) |
 
 Check which translators work from your machine: `cd backend && python check_translation.py`.
 
@@ -92,18 +93,49 @@ Every account has only the access the administrator gives it (least privilege). 
 
 * **Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` first** (see above). A new account can do nothing until the admin approves it
   (Admin Panel > Users & IDs > *Waiting for approval* > *Approve...*), so without an admin nobody can use a new installation.
-* **Policies:** *Viewer* (for shared items, which come in a later version, so it shows nothing yet), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
-  reviewing and deleting own annotations). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
+* **Policies:** *Viewer* (can only see files and work the admin shares), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
+  reviewing and deleting own annotations, and tasks). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
+  *See items shared by the admin* is also an extra for every policy except Viewer, which already has it, and *Download shared files* needs it. Both are off by default.
+  *Work on tasks* is an extra for NER only and Translate only (off by default); Annotator has it and Viewer cannot have it.
   The rules are in [`backend/access_policy.py`](backend/access_policy.py).
-* **Upgrading:** accounts that already exist keep what they could do (Annotator with upload and export). Review them in the admin panel. An ID that was
+* **Upgrading:** accounts that already exist keep what they could do (Annotator with upload and export, but no shared files; Annotator includes tasks, which reach a user only when the admin gives them). Review them in the admin panel. An ID that was
   revoked by an older version is stored as a normal account, so it keeps access too: check the rental log and set those accounts to *No access*. Back up the database first.
 * **Rented IDs** also have an end date, and an analysis limit if their policy allows NER or translation. Each successful NER or translation counts as one analysis, saved or not
   (a document with both counts as two), and its characters count the same way. Usage is taken before the work starts, so requests sent at the same time
   cannot pass the limit, and it is given back if the work fails or is cancelled. Each analysis can be saved once as a new entry.
 * **Expired** IDs can log in, see their status and ask for a renewal. **Suspended** and **revoked** IDs only see their status. A revoked ID opens again only with a new rental.
   When the admin takes access away, that account's running document jobs stop.
-* **Activity log** (table `activity_logs`): who did what and when, with languages and sizes. It never stores text, results or file names. There is no page for it yet, and old rows are not deleted automatically.
+* **Activity log** (table `activity_logs`): who did what and when, with languages and sizes. It never stores text, results or file names.
+  User activity is deleted after 180 days and admin actions after one year (at startup and once a day). The last login is kept with the account.
   Registration and *My Access* tell users what the admin can see. The admin's list of saved work shows previews of up to 200 characters.
+  **Opening the full text** is read-only and logged first: if the log entry cannot be saved, the text is not shown.
+* **User details** (Admin Panel > click a username): status, last login, groups, usage and activity for chosen dates (whole days in Indian time), and saved work.
+* **Account control:** *Force logout* ends all logins of an account (the user can log in again). *Disable* stops logins, keeps all data, and can have a reason that only
+  the admin sees. *Delete* removes the account and its saved work for ever, and the server asks for the exact username (`confirm_username`).
+* **Groups** (Admin Panel > Groups) are lists of users for sending files, tasks and shared work to them. A user can be in several groups. **A group gives no permission**,
+  users cannot see groups, the admin cannot be a member, and deleting a group keeps its members and their data.
+* **Shared files** (Admin Panel > Files): the admin stores a file (the same types as documents, at most 50 MB) with a title, and sends it to chosen users, groups or all users.
+  Sending gives no permission: a user gets the file only if their account may see shared files, and the preview lists who will and will not get it, with the reason.
+  If the list changes between the preview and *Send*, nothing is sent and a new preview is shown. Only the people listed get it; users who join a group or register later do not.
+  Each sending says what its users may do: view the text (always), analyse it, download the original. Analysing also needs NER or translation in the account, and
+  downloading needs *Download shared files*. A sending can end on a chosen day (Indian time). The admin can end a sending, remove one person, or delete the file.
+  Leaving a group, or deleting it, ends what came through that group; direct sendings stay. **What a user analysed is saved in their History with the text, and stays
+  there when access ends.** Files with no readable text (for example scanned PDFs) can only be downloaded. Downloads are always saved as files, never opened in the browser.
+  Users see only their own files, never the other recipients; the activity log records views, downloads and analyses, without file names.
+* **Tasks** (Admin Panel > Tasks): the admin makes a task (a title, instructions, *find entities*, *translate* or both, and a text of at most 100,000
+  characters, pasted or copied from a library file) with an optional last day, and gives it to chosen users, groups or all users, with the same preview as files.
+  Each user gets their own copy, under *My Tasks*. A task gives no permission: the account needs *Work on tasks* and the features the task uses.
+  The user runs the analysis (a rented ID counts it as usage, and the result is also saved in their History), removes or adds entities, corrects the
+  translation, saves and submits. Two windows cannot overwrite each other's work. Work submitted after the last day is marked late, but accepted.
+  The admin opens the work (logged first, like the full text of saved work), then approves it, which is final, or sends it back with a comment.
+  Leaving a group does not take a task away; the admin can remove a user from a task, cancel the task (users no longer see it) or delete it.
+  *Download status (CSV)* lists each user's progress, without the text. The admin has no *My Tasks* and no *Shared with me*: the Admin Panel shows everything.
+* **Shared work** (Admin Panel > Shared work): the admin presses *Share as example* on saved work in All Outputs, or on approved task work, and a
+  read-only **copy** is made (taking it is logged on the author's account first). Later changes to the original do not change the copy; deleting the
+  author's account deletes it. It is sent like a file (users, groups, all users, preview, last day, end, remove a person) and needs *See items
+  shared by the admin*. Users find it under *Shared with me*: text, entities and translation in pages. The author's name is hidden unless the admin
+  shows it. A share can allow *Copy into their History* (off by default; needs *Save own annotations*; once per item; it is not an analysis, so a
+  rented ID uses no usage), and a copy in the History stays when access ends. Authors see in *My Access* how many people see their work, never who.
 * **Export** is a feature that can be switched off, not copy protection: people can still copy what they are allowed to see.
 
 ## Changing or adding an NER model

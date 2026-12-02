@@ -101,7 +101,7 @@ def test_a_deleted_users_token_does_not_open_a_new_account_with_the_same_name(cl
     uid = _register(client, name)
     old = _headers(_login(client, name))
     assert client.get("/api/auth/me", headers=old).status_code == 200
-    assert client.delete(f"/api/admin/users/{uid}", headers=admin).status_code == 200
+    assert client.delete(f"/api/admin/users/{uid}", params={"confirm_username": name}, headers=admin).status_code == 200
     assert client.get("/api/auth/me", headers=old).status_code == 401
     _register(client, name, new_password)                          # SQLite may reuse the numeric id too; even the same password must not help
     assert client.get("/api/auth/me", headers=old).status_code == 401

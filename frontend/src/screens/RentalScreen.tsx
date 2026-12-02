@@ -32,13 +32,13 @@ const PERMISSION_LABELS: Record<string, string> = {
   'annotations.edit': 'Edit, review and delete your annotations',
   'documents.upload': 'Upload documents',
   'export.use': 'Export your annotations',
-  'shared.view': 'See items shared with you (coming later)',
-  'tasks.work': 'Work on assigned tasks (coming later)',
-  'files.download': 'Download shared files (coming later)',
+  'shared.view': 'See items shared with you',
+  'tasks.work': 'Work on tasks the admin gives you',
+  'files.download': 'Download shared files',
 };
 
 export default function RentalScreen() {
-  const { token, user, refreshUser } = useAuth();
+  const { token, user, refreshUser, can } = useAuth();
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
   const [requests, setRequests] = useState<RentalRequestItem[]>([]);
@@ -52,6 +52,7 @@ export default function RentalScreen() {
   const [maxAnalyses, setMaxAnalyses] = useState('');
   const [maxChars, setMaxChars] = useState('');
   const [note, setNote] = useState('');
+  const [sharedWork, setSharedWork] = useState<any[]>([]);       // own work the admin shares now
 
   const showToast = (msg: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ msg, type });
@@ -72,6 +73,10 @@ export default function RentalScreen() {
   }, [token]);
 
   useEffect(() => { fetchStatus(); }, [fetchStatus]);
+  useEffect(() => {
+    if (!can('annotations.view')) return;
+    axios.get(`${BACKEND_URL}/api/shared/my-work`, authHeaders()).then((r) => setSharedWork(r.data.items)).catch(() => setSharedWork([]));
+  }, [token]);
 
   const handlePreset = (d: number) => {
     setDays(String(d));
@@ -127,9 +132,9 @@ export default function RentalScreen() {
       {/* Current ID & Rental Summary Card */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>
-          <View>
+          <View style={{ flexShrink: 1 }}>
             <Text style={styles.cardTitle}>My Account & ID Rent Status</Text>
-            <Text style={styles.usernameTitle}>@{user?.username}</Text>
+            <Text style={styles.usernameTitle} numberOfLines={1}>@{user?.username}</Text>
           </View>
           <View style={[
             styles.statusPill,
@@ -234,6 +239,16 @@ export default function RentalScreen() {
           </View>
         ) : null}
       </View>
+
+      {sharedWork.length ? (
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Your work shared by the administrator</Text>
+          {sharedWork.map((w, i) => (
+            <Text key={i} style={styles.helperText}>{`Your ${w.source} is shared with ${w.users} user(s) as an example.`}</Text>
+          ))}
+          <Text style={styles.helperText}>They see a read-only copy. You are not told who they are, and they see your name only if the administrator chose to show it.</Text>
+        </View>
+      ) : null}
 
       {/* Two column layout: Request form + History */}
       <View style={styles.twoCol}>

@@ -9,11 +9,13 @@ import HomeScreen from './src/screens/HomeScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import ReviewScreen from './src/screens/ReviewScreen';
 import RentalScreen from './src/screens/RentalScreen';
+import SharedScreen from './src/screens/SharedScreen';
+import TasksScreen from './src/screens/TasksScreen';
 import AdminScreen from './src/screens/AdminScreen';
 import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 
-type Tab = 'annotate' | 'history' | 'review' | 'rent' | 'admin';
+type Tab = 'annotate' | 'history' | 'review' | 'tasks' | 'shared' | 'rent' | 'admin';
 
 const SIDEBAR_W = 230;
 const SIDEBAR_COLLAPSED = 0;
@@ -45,6 +47,9 @@ function AppInner() {
     if (can('ner.run') || can('translate.run')) base.push({ key: 'annotate', label: 'Annotate', letter: 'A' });
     if (can('annotations.view')) base.push({ key: 'history', label: 'History', letter: 'H' });
     if (can('annotations.edit')) base.push({ key: 'review', label: 'Review', letter: 'R' });
+    // the admin gets no tasks and no shared files (the Admin Panel shows them all), so these pages would always be empty
+    if (can('tasks.work') && !isAdmin) base.push({ key: 'tasks', label: 'My Tasks', letter: 'T' });
+    if (can('shared.view') && !isAdmin) base.push({ key: 'shared', label: 'Shared with me', letter: 'S' });
     base.push({ key: 'rent', label: 'My Access', letter: 'M' });
     if (isAdmin) {
       base.push({ key: 'admin', label: 'Admin Panel', letter: 'P' });
@@ -79,6 +84,8 @@ function AppInner() {
     annotate: { title: 'Annotate & Translate', sub: 'Upload documents or paste text, detect entities, translate and verify output' },
     history:  { title: 'Annotation History', sub: 'Browse, search and export your saved annotations' },
     review:   { title: 'Human Verification Queue', sub: 'Review, edit and approve or reject saved annotations' },
+    tasks:    { title: 'My Tasks', sub: 'Work the administrator gave you' },
+    shared:   { title: 'Shared with me', sub: 'Files and work the administrator shared with you' },
     rent:     { title: 'My Access & ID Rent', sub: 'See what your account can do, your rental limits, and request a rental or renewal' },
     admin:    { title: 'Admin Panel', sub: 'Manage user accounts, generate rental IDs, approve requests and view logs' },
   };
@@ -88,7 +95,7 @@ function AppInner() {
     <SafeAreaView style={styles.root}>
 
       {/* TOP HEADER — glass effect */}
-      <View style={styles.header}>
+      <View style={[styles.header, !canSidebar && styles.headerSmall]}>
         <View style={styles.headerLeft}>
           {/* Sidebar toggle */}
           {canSidebar && (
@@ -103,34 +110,19 @@ function AppInner() {
           <View style={styles.logoBox}>
             <Text style={styles.logoText}>LAT</Text>
           </View>
-          <View>
-            <Text style={styles.headerTitle}>Language Annotation Tool</Text>
-            <Text style={styles.headerSub}>NER  ·  Translation  ·  Verification  ·  Export</Text>
-          </View>
+          {canSidebar ? (
+            <View>
+              <Text style={styles.headerTitle}>Language Annotation Tool</Text>
+              <Text style={styles.headerSub}>NER  ·  Translation  ·  Verification  ·  Export</Text>
+            </View>
+          ) : null}
         </View>
 
         <View style={styles.headerRight}>
-          {/* Top-bar tabs (only on small / mobile) */}
-          {!canSidebar && (
-            <View style={styles.headerTabs}>
-              {navItems.map((item) => (
-                <TouchableOpacity
-                  key={item.key}
-                  style={[styles.headerTab, currentTab === item.key && styles.headerTabActive]}
-                  onPress={() => setActiveTab(item.key)}
-                >
-                  <Text style={[styles.headerTabText, currentTab === item.key && styles.headerTabTextActive]}>
-                    {item.label}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          )}
-
           {/* User info + role/rent badge + logout */}
           <View style={styles.userArea}>
             <View style={styles.userChip}>
-              <Text style={styles.userGreeting}>@{user?.username}</Text>
+              <Text style={styles.userGreeting} numberOfLines={1}>@{user?.username}</Text>
               {isAdmin ? (
                 <View style={styles.adminBadge}>
                   <Text style={styles.adminBadgeText}>ADMIN</Text>
@@ -149,6 +141,23 @@ function AppInner() {
           </View>
         </View>
       </View>
+
+      {/* Menu on small screens: on its own line below the header, so that every tab and Logout stay on the screen */}
+      {!canSidebar && (
+        <View style={styles.smallMenu}>
+          {navItems.map((item) => (
+            <TouchableOpacity
+              key={item.key}
+              style={[styles.headerTab, currentTab === item.key && styles.headerTabActive]}
+              onPress={() => setActiveTab(item.key)}
+            >
+              <Text style={[styles.headerTabText, currentTab === item.key && styles.headerTabTextActive]}>
+                {item.label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
 
       {/* ACCESS STATE BANNER (waiting for approval, expired, suspended, revoked) */}
       {user?.access_message ? (
@@ -228,6 +237,8 @@ function AppInner() {
           {currentTab === 'annotate' ? <HomeScreen /> :
            currentTab === 'history'  ? <HistoryScreen /> :
            currentTab === 'review'   ? <ReviewScreen /> :
+           currentTab === 'tasks'    ? <TasksScreen /> :
+           currentTab === 'shared'   ? <SharedScreen /> :
            currentTab === 'rent'     ? <RentalScreen /> :
            <AdminScreen />}
         </View>
@@ -292,6 +303,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    flexShrink: 1,          // a long username gets shorter, so that Logout stays on the screen
   },
 
   // Hamburger toggle
@@ -344,10 +356,18 @@ const styles = StyleSheet.create({
     marginTop: 1,
     fontWeight: '500',
   },
-  headerTabs: {
+  headerSmall: {
+    paddingHorizontal: 12,
+  },
+  smallMenu: {
     flexDirection: 'row',
-    gap: 4,
     flexWrap: 'wrap',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    backgroundColor: 'rgba(255,255,255,0.72)',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(124,58,237,0.08)',
   },
   headerTab: {
     paddingHorizontal: 12,
@@ -370,8 +390,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
     marginLeft: 8,
+    flexShrink: 1,
   },
   userChip: {
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -384,6 +406,7 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(124,58,237,0.1)',
   },
   userGreeting: {
+    flexShrink: 1,
     color: '#6d28d9',
     fontSize: 13,
     fontWeight: '700',

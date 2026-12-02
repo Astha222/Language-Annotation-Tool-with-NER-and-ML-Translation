@@ -152,7 +152,6 @@ Before WS0 the project could not say which model was better, by how much, or whe
 number was wrong by 0.1. Now every number comes with a sample size, an interval, a saved prediction file and (for
 speed) the hardware. This is the measuring stick that WS1 to WS8 will be judged against.
 
-
 ---
 
 ## WS1. Quick wins
@@ -265,7 +264,6 @@ chunk/stride/batch settings (5), disk space (3), result cache (13). The ONNX ada
 Cold-start latency (17.4 s -> 0.09 s), CPU inefficiency (1.7-1.9x faster NER with identical output, document NER about 1.8x faster, a harmful batching default removed),
 repeat-work cost (cache), the broken offline Japanese model (4.4 -> 17.9), and disk-full failures (visible warning and a documented model location).
 
-
 ---
 
 ## WS2. English NER: large-model accuracy at small-model speed
@@ -319,7 +317,6 @@ zero-shot baselines. Experiment C (CoNLL-only) exists to give a fair zero-shot c
   B distilroberta without teacher (ablation), C distilroberta trained on news only (zero-shot control), D deberta-v3-small + teacher.
 - Differences from the plan: no extra unlabelled in-domain text (the plan suggests 100k-300k sentences; none is available without licence questions), so the teacher labels the 22,175 gold
   sentences only; one seed by default (the notebook has an optional cell for seeds 1 and 2).
-
 
 ### WS2 results (added after the Colab run, 2026-11-16)
 
@@ -375,7 +372,6 @@ INT8 of the student not evaluated for accuracy; the Pareto plot labels overlap s
 **Problems it solves for the project.** It shows that a small model can reach the accuracy of the large one on unseen names at 3x the speed of today's default, that the earlier "speed versus accuracy" choice
 (question 1 to the mentor) was a false choice, and, equally important, it shows how an easy-to-compute benchmark number (BTC 0.81, FIN 0.76) can be mostly memorisation, which changes what must be built next
 (an in-house gold set built from realistic documents).
-
 
 ---
 
@@ -437,7 +433,6 @@ MultiCoNER dev (about 500-850 sentences per language) gives wide intervals (abou
 Hindi, the project's core goal, now has measured accuracy (0.83 / 0.76 / 0.60 on three datasets), a much better model (+0.18 to +0.23 F1) with a clear CC0 licence that removes the release blocker for Hindi, and a faster one; the app no longer highlights whole clauses for Chinese;
 and the multilingual claims in the README are replaced by measured, caveated numbers.
 
-
 ### Indian regional languages: assessment (2026-11-17, requested by the owner after WS3)
 
 **Question:** are Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia and Assamese supported? **Answer: not exposed; partly working underneath.**
@@ -457,7 +452,6 @@ Test-set sizes: as 51, bn 607, gu 1,076, kn 1,019, ml 974, mr 1,080, or 994, pa 
 (3) script-based detection for Odia and Assamese; (4) enable IndicTrans2 targets and compare with Azure on FLORES+/IN22; (5) only if needed, fine-tune or distil from IndicBERTv2 (MIT, 24 languages) with the WS2 Colab recipe; (6) transliteration (IndicXlit) for romanised input; (7) native-speaker test sets for priority languages.
 Open questions to the owner/mentor: which languages are the priority, the Hugging Face login, whether a 'beta' label is acceptable.
 
-
 ### Indian regional languages: first open-licence measurements (2026-11-17, after the owner's priorities: Hindi first, everything open source)
 Owner decisions: the mentor wants regional-language support with open-source models; Hindi is the top priority; the order of the other languages is mine. The owner created the Hugging Face login (read token, user `muskan-424`; the token was never shown in the chat).
 Full table in `evaluation/RESULTS.md` ("Indian languages: open-licence NER candidates"). Summary (strict F1, 300 sentences per language): `ai4bharat/IndicNER` (MIT) beats the unlicensed old model on Bengali (+0.158), Gujarati (+0.084) and Tamil (+0.101), ties on Telugu, and is **worse on Marathi (-0.112)**
@@ -465,7 +459,6 @@ and on Hindi (0.704 against 0.827 for the CC0 Hindi model). **The Hindi-only CC0
 **Correction of an earlier statement:** the WS3 text that Hindi "loses date highlighting" was wrong; the old model predicted 0 dates on 4,472 Hindi sentences (documents corrected, see the correction note in WS3, 3.6).
 Operational problems: IndicNER's weights download stalled twice (xet transfer, then a slow route) and succeeded with `HF_HUB_DISABLE_XET=1`; the laptop was overloaded (CPU 100%, under 1 GB RAM free; VS Code background processes), the machine suspended during one run (a 21,410 s timing artefact), and the evaluation of the remaining five languages was not run.
 Proposed language order (owner asked for my arrangement): Hindi, Marathi (now 0.79 with no new model), Bengali, Tamil, Telugu, Gujarati, Kannada, Malayalam, Punjabi, Odia, Assamese; beta-label thresholds (Stable F1 >= 0.75 with CI floor >= 0.70 on >= 500 human-labelled sentences, Beta 0.50-0.75, Experimental < 0.50) proposed and awaiting the owner's and mentor's agreement.
-
 
 ### Colab evaluation package and the per-language status table (2026-11-17, evening)
 - **Beta thresholds agreed by the owner** and implemented in `backend/language_status.py`: stable = strict F1 >= 0.75, lower end of the 95% range >= 0.70, >= 500 human-labelled sentences, open licence, and a test made by native speakers; beta = 0.50-0.75 or any
@@ -477,7 +470,6 @@ Proposed language order (owner asked for my arrangement): Hindi, Marathi (now 0.
   the Hugging Face token is read from a Colab secret, never typed. To make this possible the entity clean-up code moved from `main.py` into `backend/ner_clean.py` (no web imports; `main.py` imports it, behaviour unchanged, all tests pass), `run_all.py` loads the web app only for `app`,
   and `eval_ner.make_pipeline` uses a GPU when present. Verified in a clean folder with no web app: the Assamese test set scored through the bundle (the Hindi model scored 0.467 [0.300, 0.609] on Assamese against 0.196 for the old model; 51 sentences).
 
-
 ### Indian languages on the full test sets (Colab GPU, 2026-11-17) - results
 Notebook `WS3_Evaluate_Models_Colab.ipynb` run by the owner (Hugging Face token supplied as a Colab secret; results returned as `ws3_runs.zip`, 39 prediction files, copied into `evaluation/runs/`). The old model's Colab scores equal the laptop's (reproducibility check). Full table: `evaluation/RESULTS.md`, section "Indian languages on full test sets".
 - **The CC0 Hindi-only model `indicbert-hi-ner-naamapadam` is the best open-licence model on Hindi and eight other languages**: Marathi 0.831, Bengali 0.808, Tamil 0.750, Telugu 0.854, Gujarati 0.825, Kannada 0.826, Malayalam 0.847, Punjabi 0.732 (strict F1, 600-1,080 sentences each), +0.10 to +0.29 over IndicNER (MIT) and ahead of the unlicensed old model everywhere.
@@ -486,7 +478,6 @@ Notebook `WS3_Evaluate_Models_Colab.ipynb` run by the owner (Hugging Face token 
 - **Per-language status table regenerated** (`backend/language_status.json`): Hindi, Marathi, Bengali, Tamil, Telugu, Gujarati, Kannada, Malayalam beta (the only missing condition is "no test made by native speakers yet"), Punjabi beta (F1 0.73 < 0.75 as well), Assamese beta (0.50, 51 sentences, wide range), Odia experimental. No language is "stable" until the native-speaker condition is met.
 - **Caveats recorded:** in-domain test sets (Hindi falls from 0.827 on Naamapadam to 0.755 on HiNER and 0.601 on MultiCoNER; the other languages have no independent test); silver training labels; ORG is the weakest type (0.57-0.75); offline translation into these languages unmeasured.
 - **Recommendation to the owner / mentor:** (1) add an *independent test set* condition to "stable" (the Hindi spread shows why); (2) decide whether Naamapadam's annotators count as native speakers; (3) offer the eight beta languages in the app (language list, one NER model for all of them, status badges), keep Odia hidden, treat Assamese as experimental until a larger test set exists.
-
 
 ### Regional languages offered in the app + GLiNER prepared (2026-11-18)
 Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages first; keep the Hindi model (indicbert, CC0) as the Hindi default; GLiNER may be evaluated again (it had been excluded earlier on the owner's instruction).
@@ -500,7 +491,6 @@ Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages fi
 - **Not verified live:** an end-to-end run of the app with a Marathi, Bengali and Tamil sentence crashed twice with a segmentation fault while loading the model (0.6-1.6 GB RAM free, 0.6 GB disk free); the model file passes size and sha256 checks, so this is the laptop's memory, not the model.
   The routing is covered by unit tests and the model's accuracy was measured through the evaluation path.
 - **Constraints recorded against the brief:** Rule 10 (5 GB free) cannot be met (0.6 GB free). Rule 5: the Hindi default was changed in WS3 before the brief existed; the owner chose to keep it.
-
 
 ### 2026-11-18 - E1 (seen / unseen), annotation artefacts, GLiNER results, and CORRECTIONS to WS2
 - **Goal:** brief task A1 / E1: report accuracy on entities a model could have memorised versus entities it has not seen; add GLiNER as a candidate.
@@ -789,6 +779,52 @@ Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages fi
 - **Bug found:** saving an edit in the Review screen always failed with a server error (since 2071bfb): `patch_annotation` read two fields that the request model did not have. Fixed and tested.
 - **Live check:** `evaluation/e2e_live.py` now needs the admin's login (environment variables only, https unless local), approves its test user and deletes it at the end.
 - **Tests:** all backend tests pass on SQLite. The access, admin, job-persistence and API tests (172) also pass on a temporary PostgreSQL 18 server, including 12 simultaneous requests against a limit of 3. The upgrade from 87d5939 was checked there with a normal and a rented account. A run of the web build in headless Edge (temporary SQLite, fake NER and MongoDB) passed 22 of 22 checks, from registration and approval to revoking an ID while its page was open. Not tested: real models, real MongoDB, Oracle.
+
+### 2026-12-02 01:50 - Step 2 of the admin changes: user details, account control, groups
+- **User details:** last login, groups, usage and activity per account, with date, action and success/failure filters and pages. The admin chooses whole Indian days (UTC+05:30, at most 366), and the server converts them to UTC. The log's UTC timestamps have a fixed format, so they can be compared as text. Usage counts successful work only; failures are counted separately. The admin's own page also lists actions on other accounts, but not their usage.
+- **Full text:** `GET /api/admin/annotations/{id}` is read-only. It writes its log row before returning the text and answers 503 without the text if the row cannot be saved. The row stores the admin, the owner, the annotation id and the time, never the text.
+- **Log clean-up:** user activity is deleted after 180 days and admin actions after 365, at startup and once a day. `users.last_login_at` keeps the last login; for older accounts it is taken from the log until their next login.
+- **Force logout:** login tokens contain `users.session_version`, which is increased by one UPDATE. Tokens without it count as version 0, so the update itself logs nobody out.
+- **Disable and delete:** Disable can have a reason, stored with the account. It is shown only to the admin and not logged. It is cleared when the account is enabled or rented again. Delete needs `confirm_username` to match exactly, which the server checks. The quick Delete button is gone from the user list.
+- **Groups:** tables `user_groups` and `group_members`. Names are unique whatever their upper or lower case. Adding members is all-or-nothing, the admin cannot be a member, and an account that becomes the admin leaves its groups. `access_policy.py` does not use groups, and a test checks that membership does not change what a user may do. Group changes are logged with the group name.
+- **Log accuracy:** if a document's entities succeed but its translation fails, the log now records entities only. Before, it recorded both.
+- **Found by browser tests:** (1) on phones, the header made the browser zoom the page out, and Admin Panel and Logout were off the screen. This was there before Step 2. Below 768 px the menu now has its own line. My first phone check passed wrongly, because it used the zoomed-out width reported by the browser. The corrected check uses the real 390 px, and all seven of its admin layout checks failed on the old header. (2) An admin message could disappear early, because an older message's timer hid it. (3) A long username made the My Access page too wide. All three are fixed.
+- **Tests:** 32 new backend tests. On a temporary PostgreSQL 18 server, 130 account, access, admin and job-persistence tests pass, and a Step 1 database (184c732) was upgraded with a working old login, also after a second start. In headless Edge, 45 of 45 Step 2 checks (including 390 px width and a 30-character username) and 22 of 22 Step 1 checks pass, with temporary SQLite and fake NER and MongoDB. Not tested: real models, real MongoDB, Oracle and real phones.
+- **Not in this step:** sending files, annotations or tasks to users. Groups cannot be used for sending yet.
+
+### 2026-12-02 14:21 - Step 3 of the admin changes: file library and sharing
+- **Why:** the admin wants to share files with one user, chosen users, a group or everyone, and control what each person may do with them.
+- **Two layers:** a user gets a file only when the account may see shared files AND a share for that user is active. Viewer includes `shared.view`; for the other policies it is an extra, and `files.download` is an extra that needs it. Both are off by default and existing accounts do not get them (`access_policy.extra_allowed`). Groups still give no permission: the send preview lists who will not get the file and why.
+- **Tables:** `shared_files` (the file name is stored only here, never in the log), `file_shares` (analyse/download switches, last day, ended) and `file_share_recipients` (one row per person, with where it came from: direct, `all` or `group:<id>`). `jobs.shared_file_id` is added by the migration.
+- **Sending:** `/share/preview` returns the recipients and a fingerprint; `/share` sends only if the list is still the same, otherwise 409 and a new preview. Only the people listed get it; users who register or join a group later do not. Each recipient gets one log row. A share can end on a chosen day (Indian time, at most 10 years away).
+- **Ending access:** the admin can end one share, remove one person (all their shares of that file) or delete the file. Leaving a group or deleting it removes only what came through that group and stops running jobs on those files. Deleting an account removes its rows.
+- **Using a file:** text is shown in pages of 5,000 characters. Downloads are always saved as attachments (`application/octet-stream`, `nosniff`, `no-store`). Analysing copies the text into the user's own document job, and the result stays in their History after access ends (agreed). Files with no readable text can only be downloaded. Limits: 50 MB per file and `SHARED_FILES_MAX_GB` in total (default 5), checked under a lock.
+- **Storage:** `FILE_DIR` (default `backend/shared_files`; `/data/files` on a volume in Docker and on Oracle). It is ignored by git and Docker, and must be backed up with the database. At startup unfinished uploads older than an hour are removed; files without a database row are only reported.
+- **Frontend:** Admin Panel > Files (upload, details, send form with preview, shares, who can use it now), a shared picker for users, groups and all users, and *Shared with me* for users (view, analyse, download, only as allowed). The policy picker offers only the extras that fit the policy. Placeholders in the new admin screens were as dark as typed text and are now light.
+- **Tests:** 35 new backend tests. The whole suite (520) passes on SQLite and on a temporary PostgreSQL 18 server, except 2 that need the real models and are skipped. A Step 2 database (6a04231) was upgraded on PostgreSQL: the old login works and gets no new permission, and upload, preview, send, view, refused download, leaving the group (the direct share stays), removing access and deleting the file (nothing left on disk) all work. In headless Edge, with temporary SQLite and fake NER and MongoDB, 23 of 23 Step 3 checks (including 390 px width) passed 6 runs in a row, and 45 of 45 Step 2 checks pass. The browser check had failed now and then because it clicked before a list had loaded; it now waits for each button.
+- **Not in this step:** tasks and sharing annotations (Steps 4 and 5). Not tested: real models, real MongoDB, Oracle and real phones.
+
+### 2026-12-02 15:43 - Step 4 of the admin changes: tasks
+- **Why:** the admin wants to give users work on a text and check it. Agreed rules: `tasks.work` is in Annotator and an extra (off by default) for NER only and Translate only, never for Viewer; a task gives its text but never the file; leaving a group does not take a task away; late work is accepted and marked late; returned work comes back with a comment and approved work is final; analyses count as rental usage.
+- **Permission:** `tasks.work` is now a real permission and an extra (`access_policy.extra_allowed`); `PLANNED` is empty. A user needs `tasks.work`, `annotations.save` and the features of the task's kind; this is checked on every request and again when an analysis starts or restarts.
+- **Tables:** `tasks` (title, instructions, kind, languages, a copy of the text of at most 100,000 characters with one kind of line end, last day, cancelled) and `task_assignments` (one row per user and task, unique: status, draft entities and translation, a version number, late, the admin's comment, times). `jobs.task_assignment_id` is added by the migration.
+- **Giving tasks:** the same preview and fingerprint as files (`_collect_recipients` is now shared with `_plan_share`, and `_last_day_utc` with the share's last day). The preview says why someone cannot get it (no permission, a missing feature, waiting, expired, already has it); the admin never gets tasks. A race with another window gives 409.
+- **Doing the work:** *Run* writes the task text exactly (`newline=""`) and starts the normal document job; when it finishes the result becomes the draft (unless the work was submitted or removed meanwhile) and is also saved in the History. Saving and submitting are conditional UPDATEs on the version, so an older window or a finished analysis cannot be overwritten. Entities are checked against the text; an entity without a place goes to the first place of its word that is not marked yet (entities with a place are placed first). Submitting needs a result, and is refused while an analysis runs.
+- **The admin:** list with counts, details with each user's progress, opening the work (logged first: no log row, no work), approve or send back (a comment is needed), remove a user, cancel (users no longer see it and running analyses stop), delete, and a CSV of the progress without text (cells that would start a formula get a `'`).
+- **Log:** `admin.task_create/update/cancel/delete/assign/unassign/open/approve/return/export` and `task.view/run/save/submit`, never the text.
+- **Frontend:** Admin Panel > Tasks, and *My Tasks* for users (text in pages, Run, remove and add entities, edit the translation, Save, Submit, the admin's comment). The admin no longer sees *My Tasks* or *Shared with me*: both pages were always empty for the admin.
+- **Tests:** 17 new backend tests. The whole suite (537) passes on SQLite and on a temporary PostgreSQL 18 server, except 2 that need the real models. A Step 3 database (f72b8d8) was upgraded on PostgreSQL and started twice: the old login works, Annotator gets tasks and NER only does not, the Step 3 share still works, and making, giving, saving (an old version refused), submitting, approving, the CSV and deleting all work. In headless Edge (temporary SQLite, fake NER and MongoDB) 25 of 25 Step 4 checks pass, from making a task to sending it back and approving it, at desktop and 390 px width; the Step 2 (45) and Step 3 (23) checks still pass on the same build.
+- **Not in this step:** sharing annotations (Step 5). Not tested: real models, real MongoDB, Oracle and real phones.
+
+### 2026-12-02 16:43 - Step 5 of the admin changes: sharing annotations
+- **Why:** the admin wants to show good work to users as an example. Agreed rules: only the admin shares; a copy is shared, not the original; the author's name is hidden unless the admin shows it; no new permission (`shared.view` is now named "See items shared by the admin"); copying into one's History is a per-share option, off by default; authors see how many people see their work, never who.
+- **Tables:** `shared_annotations` (the copy: text, translation, entities as JSON, languages, title, note, whether the author is shown, the author's id and where it came from), `annotation_shares` and `annotation_share_recipients` (the same model as files: one row per way someone got it), `annotation_copies` (one copy into the History per user and item). New tables only; nothing in the existing ones changes.
+- **Making a copy:** from saved work (text and translation from SQL, entities from MongoDB) or from approved task work (the task text and the user's corrected draft). It is logged on the author's account before anything is written; my first version wrote the row and then logged, which on SQLite waited 30 seconds for its own lock and then refused every time. The backend tests on SQLite caught it; on PostgreSQL it would not have shown.
+- **Sending and ending:** `_collect_recipients` and `_last_day_utc` from Steps 3-4, a fingerprint, 409 when the list changed; end a share, remove a person, delete the copy. Leaving or deleting a group ends only what came through it. Deleting the author's account deletes their shared copies with every share (Step 2 promised that deleting an account deletes its work). Copies users made into their History stay.
+- **Reading:** text and translation in pages of 5,000 characters and entities in pages of 50; opening is logged once (not per page). Copying needs `annotations.save` and a share that allows it, happens once, and uses no rental usage (it is not an analysis).
+- **Frontend:** *Share as example* in All Outputs and on approved task work, Admin Panel > Shared work (title, note, show the author, send with preview, who can see it, shares, delete), a *Shared work* part in *Shared with me*, and a note in *My Access* for authors.
+- **Tests:** 11 new backend tests. The whole suite (548) passes on SQLite and on a temporary PostgreSQL 18 server, except 2 that need the real models. A Step 4 database (72d6900) was upgraded on PostgreSQL: the old login and the Step 4 task stay, and making a copy, sending it, reading it, copying it once (the second time 409), the author's count and deleting the author (no rows left) all work. In headless Edge (temporary SQLite, fake NER and MongoDB) 15 of 15 Step 5 checks pass three runs in a row, at desktop and 390 px width, and the Step 2 (45), Step 3 (23) and Step 4 (25) checks still pass on the same build.
+- **Not tested:** real models, real MongoDB, Oracle and real phones.
 
 ### 2026-12-02 17:11 - The server did not start with SQLAlchemy 2.1 (database driver)
 - **What happened:** on the AWS server the backend stopped at start with `No module named 'psycopg'`. `requirements.txt` asks for `sqlalchemy>=2.0` and installs only `psycopg2-binary`. A new install got SQLAlchemy 2.1, which uses psycopg (version 3) for a URL like `postgresql://...`; 2.0 used psycopg2. The server was kept running by writing `postgresql+psycopg2://` in its own compose file.

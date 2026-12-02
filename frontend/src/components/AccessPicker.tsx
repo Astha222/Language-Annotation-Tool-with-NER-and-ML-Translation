@@ -9,6 +9,7 @@ export interface AccessCatalog {
     accepts_extras: boolean;
     needs_analysis_limit: boolean;
     permissions: { key: string; label: string }[];
+    allowed_extras: string[];
   }[];
   extras: { key: string; label: string }[];
 }
@@ -55,7 +56,7 @@ export default function AccessPicker({ catalog, policy, extras, onChange, allowN
         <>
           <Text style={styles.label}>Extra permissions (off unless you turn them on)</Text>
           <View style={styles.row}>
-            {catalog.extras.map((x) => {
+            {catalog.extras.filter((x) => current.allowed_extras.includes(x.key)).map((x) => {
               const on = extras.includes(x.key);
               return (
                 <TouchableOpacity key={x.key} style={[styles.pill, on && styles.pillOn]} onPress={() => toggle(x.key)}>
@@ -64,6 +65,9 @@ export default function AccessPicker({ catalog, policy, extras, onChange, allowN
               );
             })}
           </View>
+          {extras.includes('files.download') && !extras.includes('shared.view') && !current.permissions.some((p) => p.key === 'shared.view') ? (
+            <Text style={styles.hint}>Download needs "See items shared by the admin" as well.</Text>
+          ) : null}
         </>
       ) : null}
     </View>
