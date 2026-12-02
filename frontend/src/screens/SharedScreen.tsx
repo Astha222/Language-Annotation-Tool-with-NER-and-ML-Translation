@@ -16,8 +16,10 @@ export default function SharedScreen() {
   const targets = offeredLanguages(useLanguageTable());
 
   const [files, setFiles] = useState<any[] | null>(null);
+  const [items, setItems] = useState<any[] | null>(null);       // shared annotations
   const [message, setMessage] = useState<{ text: string; bad?: boolean } | null>(null);
-  const [reading, setReading] = useState<any>(null);         // the open text page
+  const [reading, setReading] = useState<any>(null);         // the open text page of a file
+  const [viewing, setViewing] = useState<any>(null);         // the open shared annotation
   const [working, setWorking] = useState<any>(null);         // the file whose analysis window is open
   const [mode, setMode] = useState<'ner' | 'translate' | 'both'>('ner');
   const [target, setTarget] = useState('en');
@@ -29,16 +31,33 @@ export default function SharedScreen() {
   const say = (text: string, bad = false) => setMessage({ text, bad });
 
   const load = useCallback(async () => {
-    try { setFiles((await axios.get(`${BACKEND_URL}/api/shared/files`, auth)).data.files); }
-    catch (err) { say(errorText(err, 'Could not load the shared files'), true); }
+    try {
+      const [f, a] = await Promise.all([axios.get(`${BACKEND_URL}/api/shared/files`, auth), axios.get(`${BACKEND_URL}/api/shared/annotations`, auth)]);
+      setFiles(f.data.files); setItems(a.data.items);
+    } catch (err) { say(errorText(err, 'Could not load the shared items'), true); }
   }, [token]);
   useEffect(() => { load(); }, [load]);
 
   const read = async (f: any, page = 1) => {
     try {
       const r = await axios.get(`${BACKEND_URL}/api/shared/files/${f.id}/text`, { ...auth, params: { page } });
-      setReading({ ...r.data, file: f }); setWorking(null);
+      setReading({ ...r.data, file: f }); setWorking(null); setViewing(null);
     } catch (err) { say(errorText(err, 'Could not open the file'), true); }
+  };
+
+  const view = async (id: number, pages = { page: 1, tpage: 1, epage: 1 }) => {
+    try {
+      const r = await axios.get(`${BACKEND_URL}/api/shared/annotations/${id}`, { ...auth, params: pages });
+      setViewing(r.data); setReading(null); setWorking(null);
+    } catch (err) { say(errorText(err, 'Could not open it'), true); }
+  };
+
+  const copyItem = async (id: number) => {
+    try {
+      await axios.post(`${BACKEND_URL}/api/shared/annotations/${id}/copy`, {}, auth);
+      say('Copied into your History.');
+      await load();
+    } catch (err) { say(errorText(err, 'Could not copy it'), true); }
   };
 
   const download = async (f: any) => {
@@ -52,7 +71,7 @@ export default function SharedScreen() {
     .filter(Boolean) as ('ner' | 'translate' | 'both')[];
 
   const openAnalyse = (f: any) => {
-    setWorking(f); setReading(null); setResult(null); setJob(null);
+    setWorking(f); setReading(null); setViewing(null); setResult(null); setJob(null);
     setMode(modes[0] || 'ner');
   };
 
@@ -73,6 +92,7 @@ export default function SharedScreen() {
     } catch (err) { setJob(null); say(errorText(err, 'The analysis could not start'), true); }
   };
 
+  const nothing = files && items && files.length === 0 && items.length === 0;
   return (
     <ScrollView style={{ flex: 1, backgroundColor: '#F3F2FF' }} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
       {message ? (
@@ -81,7 +101,42 @@ export default function SharedScreen() {
         </View>
       ) : null}
 
-      {reading ? (
+      {viewing ? (
+        <View>
+          <View style={ui.card}>
+            <View style={[ui.row, { alignItems: 'center' }]}>
+              <TouchableOpacity style={ui.btn} onPress={() => setViewing(null)}><Text style={ui.btnText}>‹ Shared with me</Text></TouchableOpacity>
+              <Text style={ui.title}>{viewing.title}</Text>
+            </View>
+            <Text style={[ui.small, { marginTop: 8 }]}>
+              {`Shared by the administrator${viewing.author ? ` · work of @${viewing.author}` : ''} · read-only · the administrator can see that you opened it`}
+            </Text>
+            {viewing.note ? <Text style={[ui.text, { marginTop: 6 }]}>{viewing.note}</Text> : null}
+            {viewing.can_copy && can('annotations.save') ? (
+              <TouchableOpacity style={[ui.btn, { alignSelf: 'flex-start', marginTop: 8 }]} onPress={() => copyItem(viewing.id)}><Text style={ui.btnText}>Copy to my History</Text></TouchableOpacity>
+            ) : null}
+          </View>
+          <View style={ui.card}>
+            <Text style={ui.heading}>Text</Text>
+            <Text style={ui.text} selectable>{viewing.text}</Text>
+            {viewing.pages > 1 ? <Pager page={viewing.page} pages={viewing.pages} total={viewing.chars} onPage={(p) => view(viewing.id, { page: p, tpage: viewing.tpage, epage: viewing.epage })} /> : null}
+          </View>
+          <View style={ui.card}>
+            <Text style={ui.heading}>{`Entities (${viewing.entity_count})`}</Text>
+            {viewing.entities.length === 0 ? <Text style={ui.small}>None.</Text> : viewing.entities.map((e: any, i: number) => (
+              <Text key={`${e.start}-${i}`} style={[ui.text, ui.line]}>{`${e.word} · ${e.entity_group}`}</Text>
+            ))}
+            {viewing.epages > 1 ? <Pager page={viewing.epage} pages={viewing.epages} total={viewing.entity_count} onPage={(p) => view(viewing.id, { page: viewing.page, tpage: viewing.tpage, epage: p })} /> : null}
+          </View>
+          {viewing.has_translation ? (
+            <View style={ui.card}>
+              <Text style={ui.heading}>{`Translation${viewing.target_lang ? ` (${viewing.target_lang})` : ''}`}</Text>
+              <Text style={ui.text} selectable>{viewing.translation}</Text>
+              {viewing.tpages > 1 ? <Pager page={viewing.tpage} pages={viewing.tpages} total={viewing.tchars} onPage={(p) => view(viewing.id, { page: viewing.page, tpage: p, epage: viewing.epage })} /> : null}
+            </View>
+          ) : null}
+        </View>
+      ) : reading ? (
         <View style={ui.card}>
           <View style={[ui.row, { alignItems: 'center' }]}>
             <TouchableOpacity style={ui.btn} onPress={() => setReading(null)}><Text style={ui.btnText}>‹ Shared files</Text></TouchableOpacity>
@@ -126,24 +181,47 @@ export default function SharedScreen() {
         </View>
       ) : (
         <>
-          <Text style={[ui.small, { marginBottom: 10 }]}>Files the administrator shared with you. You see only what you are allowed to do with each one.</Text>
-          {!files ? <ActivityIndicator color="#7c3aed" /> : files.length === 0 ? (
+          <Text style={[ui.small, { marginBottom: 10 }]}>What the administrator shared with you. You see only what you are allowed to do with each item.</Text>
+          {!files || !items ? <ActivityIndicator color="#7c3aed" /> : nothing ? (
             <View style={ui.card}><Text style={ui.small}>Nothing has been shared with you.</Text></View>
-          ) : files.map((f) => (
-            <View key={f.id} style={ui.card}>
-              <Text style={ui.title}>{f.title}</Text>
-              {f.description ? <Text style={ui.text}>{f.description}</Text> : null}
-              <Text style={ui.small}>
-                {`${f.original_name} · ${size(f.size_bytes)} · shared ${istTime(f.shared_at)}` + (f.expires_at ? ` · until ${istTime(f.expires_at)}` : '')}
-              </Text>
-              <View style={[ui.row, { marginTop: 8 }]}>
-                {f.has_text ? <TouchableOpacity style={ui.btn} onPress={() => read(f)}><Text style={ui.btnText}>View</Text></TouchableOpacity> : null}
-                {f.can_analyze && modes.length ? <TouchableOpacity style={ui.btn} onPress={() => openAnalyse(f)}><Text style={ui.btnText}>Analyse</Text></TouchableOpacity> : null}
-                {f.can_download && Platform.OS === 'web' ? <TouchableOpacity style={ui.btn} onPress={() => download(f)}><Text style={ui.btnText}>Download</Text></TouchableOpacity> : null}
-                {!f.has_text && !f.can_download ? <Text style={ui.small}>No text could be read from this file, and downloading is not allowed.</Text> : null}
-              </View>
-            </View>
-          ))}
+          ) : (
+            <>
+              {files.length ? <Text style={[ui.heading, { marginTop: 4 }]}>Files</Text> : null}
+              {files.map((f) => (
+                <View key={`f${f.id}`} style={ui.card}>
+                  <Text style={ui.title}>{f.title}</Text>
+                  {f.description ? <Text style={ui.text}>{f.description}</Text> : null}
+                  <Text style={ui.small}>
+                    {`${f.original_name} · ${size(f.size_bytes)} · shared ${istTime(f.shared_at)}` + (f.expires_at ? ` · until ${istTime(f.expires_at)}` : '')}
+                  </Text>
+                  <View style={[ui.row, { marginTop: 8 }]}>
+                    {f.has_text ? <TouchableOpacity style={ui.btn} onPress={() => read(f)}><Text style={ui.btnText}>View</Text></TouchableOpacity> : null}
+                    {f.can_analyze && modes.length ? <TouchableOpacity style={ui.btn} onPress={() => openAnalyse(f)}><Text style={ui.btnText}>Analyse</Text></TouchableOpacity> : null}
+                    {f.can_download && Platform.OS === 'web' ? <TouchableOpacity style={ui.btn} onPress={() => download(f)}><Text style={ui.btnText}>Download</Text></TouchableOpacity> : null}
+                    {!f.has_text && !f.can_download ? <Text style={ui.small}>No text could be read from this file, and downloading is not allowed.</Text> : null}
+                  </View>
+                </View>
+              ))}
+              {items.length ? <Text style={[ui.heading, { marginTop: 4 }]}>Shared work</Text> : null}
+              {items.map((i) => (
+                <View key={`a${i.id}`} style={ui.card}>
+                  <Text style={ui.title}>{i.title}</Text>
+                  {i.note ? <Text style={ui.text}>{i.note}</Text> : null}
+                  <Text style={ui.small}>
+                    {`${i.entity_count} entities · ${i.chars.toLocaleString()} characters${i.has_translation ? ' · with translation' : ''}${i.author ? ` · work of @${i.author}` : ''}`
+                      + ` · shared ${istTime(i.shared_at)}` + (i.expires_at ? ` · until ${istTime(i.expires_at)}` : '')}
+                  </Text>
+                  <View style={[ui.row, { marginTop: 8 }]}>
+                    <TouchableOpacity style={ui.btn} onPress={() => view(i.id)}><Text style={ui.btnText}>Open</Text></TouchableOpacity>
+                    {i.can_copy && can('annotations.save') ? (
+                      i.copied ? <Text style={ui.small}>Copied into your History.</Text>
+                        : <TouchableOpacity style={ui.btn} onPress={() => copyItem(i.id)}><Text style={ui.btnText}>Copy to my History</Text></TouchableOpacity>
+                    ) : null}
+                  </View>
+                </View>
+              ))}
+            </>
+          )}
         </>
       )}
     </ScrollView>

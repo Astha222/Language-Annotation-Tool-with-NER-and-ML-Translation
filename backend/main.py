@@ -281,6 +281,58 @@ class TaskAssignmentDB(Base):
     submitted_at      = Column(String(50), nullable=True)
     reviewed_at       = Column(String(50), nullable=True)
 
+class SharedAnnotationDB(Base):
+    """A copy of saved work (or approved task work) that the admin shares as an example, read-only. Taken when it is made, so later
+    changes to the original do not change it. Deleting the author's account deletes it."""
+    __tablename__ = "shared_annotations"
+    id                   = Column(Integer, primary_key=True, index=True)
+    owner_id             = Column(Integer, nullable=True, index=True)       # whose work it is
+    source               = Column(String(160), nullable=False)              # for the owner and the admin: "saved work #12" or "task: Names"
+    source_annotation_id = Column(Integer, nullable=True)
+    title                = Column(String(120), nullable=False)
+    note                 = Column(String(500), nullable=True)
+    show_author          = Column(Boolean, nullable=False, default=False)  # recipients see the author's name only if the admin chose it
+    original_text        = Column(Text, nullable=False)
+    translated_text      = Column(Text, nullable=True)
+    entities             = Column(Text, nullable=False, default="[]")      # JSON list
+    entity_count         = Column(Integer, nullable=False, default=0)
+    source_lang          = Column(String(16), nullable=True)
+    target_lang          = Column(String(16), nullable=True)
+    chars                = Column(Integer, nullable=False, default=0)
+    created_by           = Column(String(100), nullable=False)
+    created_at           = Column(String(50), nullable=False)
+
+class AnnotationShareDB(Base):
+    """One "send" of a shared annotation: whether recipients may copy it into their History, and until when."""
+    __tablename__ = "annotation_shares"
+    id              = Column(Integer, primary_key=True, index=True)
+    item_id         = Column(Integer, ForeignKey("shared_annotations.id"), nullable=False, index=True)
+    can_copy        = Column(Boolean, nullable=False, default=False)
+    expires_at      = Column(String(50), nullable=True)
+    recipient_count = Column(Integer, nullable=False, default=0)
+    created_by      = Column(String(100), nullable=False)
+    created_at      = Column(String(50), nullable=False)
+    revoked_at      = Column(String(50), nullable=True)
+
+class AnnotationShareRecipientDB(Base):
+    """Who got a share and why (as for files: one row per way, so leaving one group ends only that)."""
+    __tablename__ = "annotation_share_recipients"
+    __table_args__ = (UniqueConstraint("share_id", "user_id", "source_key"),)
+    id         = Column(Integer, primary_key=True, index=True)
+    share_id   = Column(Integer, ForeignKey("annotation_shares.id"), nullable=False, index=True)
+    user_id    = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    source_key = Column(String(30), nullable=False)
+    group_id   = Column(Integer, nullable=True, index=True)
+    added_at   = Column(String(50), nullable=False)
+
+class AnnotationCopyDB(Base):
+    """A user copied a shared annotation into their History: once per item."""
+    __tablename__ = "annotation_copies"
+    item_id       = Column(Integer, primary_key=True)
+    user_id       = Column(Integer, primary_key=True, index=True)
+    annotation_id = Column(Integer, nullable=True)
+    created_at    = Column(String(50), nullable=False)
+
 class AnnotationDB(Base):
     __tablename__ = "annotations"
     id              = Column(Integer, primary_key=True, index=True)
@@ -472,6 +524,7 @@ def seed_admin_from_env():
         db.flush()                                  # a new account gets its id here
         db.query(GroupMemberDB).filter(GroupMemberDB.user_id == admin.id).delete(synchronize_session=False)     # groups are for users only
         db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == admin.id).delete(synchronize_session=False)   # the admin sees every file
+        db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.user_id == admin.id).delete(synchronize_session=False)
         db.query(TaskAssignmentDB).filter(TaskAssignmentDB.user_id == admin.id).delete(synchronize_session=False)   # the admin has no tasks
         for other in db.query(UserDB).filter(UserDB.role == "admin", UserDB.id != admin.id).all():
             other.role = "user"
@@ -3448,6 +3501,7 @@ def admin_delete_group(group_id: int, db: Session = Depends(get_db), admin: User
     name = _find_group(db, group_id).name
     affected = {r[0] for r in db.query(FileShareRecipientDB.user_id).filter(FileShareRecipientDB.group_id == group_id)}
     ended = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.group_id == group_id).delete(synchronize_session=False)
+    db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.group_id == group_id).delete(synchronize_session=False)
     db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id).delete(synchronize_session=False)
     db.query(UserGroupDB).filter(UserGroupDB.id == group_id).delete(synchronize_session=False)
     _commit_group(db, "The group was changed at the same time. Please try again.")
@@ -3491,6 +3545,8 @@ def admin_remove_group_member(group_id: int, user_id: int, db: Session = Depends
         raise HTTPException(status_code=404, detail="This user is not in the group.")
     # access that came through this group ends; access from other groups, direct shares or "all users" stays
     ended = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.group_id == group_id, FileShareRecipientDB.user_id == user_id).delete(synchronize_session=False)
+    db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.group_id == group_id, AnnotationShareRecipientDB.user_id == user_id).delete(
+        synchronize_session=False)
     db.commit()
     _log_activity(user_id, username, "admin.group_remove", actor=admin.username, ref_id=group_id,
                   details=name + (f"; {ended} shared-file access(es) from this group ended" if ended else ""))
@@ -4548,6 +4604,375 @@ def admin_export_task(task_id: int, db: Session = Depends(get_db), admin: UserDB
                              headers={"Content-Disposition": f"attachment; filename=task-{task_id}.csv", "X-Content-Type-Options": "nosniff"})
 
 
+# =======================================================
+# SHARED ANNOTATIONS: the admin shares a copy of saved work, or of approved task work, as a read-only example
+# =======================================================
+SHARED_ENTITIES_PAGE = 50
+
+
+class SharedAnnotationCreate(BaseModel):
+    annotation_id:      Optional[int] = None
+    task_assignment_id: Optional[int] = None
+    title:              str = ""
+    note:               str = ""
+    show_author:        bool = False
+
+
+class SharedAnnotationUpdate(BaseModel):
+    title:       Optional[str] = None
+    note:        Optional[str] = None
+    show_author: Optional[bool] = None
+
+
+class AnnotationShareBody(BaseModel):
+    user_ids:    List[int] = []
+    group_ids:   List[int] = []
+    all_users:   bool = False
+    can_copy:    bool = False
+    expires_on:  Optional[str] = None
+    fingerprint: Optional[str] = None
+
+
+def _active_annotation_shares(db: Session, user_id: int, item_id: Optional[int] = None):
+    now = _utc_now()
+    q = (db.query(AnnotationShareDB).join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.share_id == AnnotationShareDB.id)
+         .filter(AnnotationShareRecipientDB.user_id == user_id, AnnotationShareDB.revoked_at.is_(None),
+                 or_(AnnotationShareDB.expires_at.is_(None), AnnotationShareDB.expires_at > now)))
+    if item_id is not None:
+        q = q.filter(AnnotationShareDB.item_id == item_id)
+    return q.distinct().all()
+
+
+def _annotation_access(db: Session, user: UserDB, item_id: int) -> Optional[dict]:
+    """What this user may do with this shared annotation now: the account must see shared items AND a share must be active."""
+    perms = _permissions(user)
+    if "shared.view" not in perms:
+        return None
+    shares = _active_annotation_shares(db, user.id, item_id)
+    if not shares:
+        return None
+    ends = [s.expires_at for s in shares]
+    return {"copy": any(s.can_copy for s in shares) and "annotations.save" in perms,
+            "expires_at": None if None in ends else max(ends), "shared_at": max(s.created_at for s in shares)}
+
+
+def _shared_item_for(db: Session, user: UserDB, item_id: int) -> tuple:
+    item = db.get(SharedAnnotationDB, item_id)
+    access = _annotation_access(db, user, item_id) if item else None
+    if not access:
+        raise HTTPException(status_code=404, detail="Not found.")
+    return item, access
+
+
+def _item_out(db: Session, item: SharedAnnotationDB, admin_view: bool = False) -> dict:
+    owner = db.get(UserDB, item.owner_id) if item.owner_id is not None and (admin_view or item.show_author) else None
+    out = {"id": item.id, "title": item.title, "note": item.note, "chars": item.chars, "entity_count": item.entity_count,
+           "source_lang": item.source_lang, "target_lang": item.target_lang, "has_translation": bool(item.translated_text),
+           "author": owner.username if owner and (admin_view or item.show_author) else None, "created_at": item.created_at}
+    if admin_view:
+        out.update({"show_author": item.show_author, "source": item.source})
+    return out
+
+
+def _page(text: str, page: int, size: int) -> tuple:
+    pages = max(1, -(-len(text) // size))
+    page = max(1, min(page, pages))
+    return text[(page - 1) * size: page * size], page, pages
+
+
+# ── what users see ──────────────────────────────────────────────────────────
+@app.get("/api/shared/annotations")
+def list_shared_annotations(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view"))):
+    """Annotations shared with this user. Other recipients are never shown; the author only if the admin chose it."""
+    ids = {s.item_id for s in _active_annotation_shares(db, current_user.id)}
+    copied = {r[0] for r in db.query(AnnotationCopyDB.item_id).filter(AnnotationCopyDB.user_id == current_user.id)}
+    out = []
+    for item in db.query(SharedAnnotationDB).filter(SharedAnnotationDB.id.in_(ids)).all() if ids else []:
+        access = _annotation_access(db, current_user, item.id)
+        if access:
+            out.append({**_item_out(db, item), "can_copy": access["copy"], "copied": item.id in copied,
+                        "expires_at": access["expires_at"], "shared_at": access["shared_at"]})
+    return {"items": sorted(out, key=lambda x: x["shared_at"], reverse=True)}
+
+
+@app.get("/api/shared/annotations/{item_id}")
+def read_shared_annotation(item_id: int, page: int = 1, tpage: int = 1, epage: int = 1, db: Session = Depends(get_db),
+                           current_user: UserDB = Depends(require_permission("shared.view"))):
+    """The text, the translation and the entities, each in pages."""
+    item, access = _shared_item_for(db, current_user, item_id)
+    text, page, pages = _page(item.original_text, page, SHARED_PAGE_CHARS)
+    translation, tpage, tpages = _page(item.translated_text or "", tpage, SHARED_PAGE_CHARS)
+    entities = json.loads(item.entities or "[]")
+    epages = max(1, -(-len(entities) // SHARED_ENTITIES_PAGE))
+    epage = max(1, min(epage, epages))
+    if page == tpage == epage == 1:
+        _log_activity(current_user.id, current_user.username, "shared.annotation_view", ref_id=item.id)
+    return {**_item_out(db, item), "can_copy": access["copy"], "page": page, "pages": pages, "text": text,
+            "tpage": tpage, "tpages": tpages, "tchars": len(item.translated_text or ""), "translation": translation, "epage": epage, "epages": epages,
+            "entities": entities[(epage - 1) * SHARED_ENTITIES_PAGE: epage * SHARED_ENTITIES_PAGE]}
+
+
+@app.post("/api/shared/annotations/{item_id}/copy", status_code=201)
+def copy_shared_annotation(item_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view", "annotations.save"))):
+    """Copy a shared annotation into the user's own History, once, if the share allows it. It is not an analysis, so it uses no rental usage."""
+    item, access = _shared_item_for(db, current_user, item_id)
+    if not access["copy"]:
+        raise HTTPException(status_code=403, detail="This item may not be copied. Please contact the administrator.")
+    db.add(AnnotationCopyDB(item_id=item.id, user_id=current_user.id, created_at=_utc_now()))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="You already copied this into your History.")
+    try:
+        row, _ = _store_annotation(db, current_user.id, item.original_text, item.translated_text, json.loads(item.entities or "[]"),
+                                   item.source_lang or "en", item.target_lang or "fr", f"Shared: {item.title}"[:255])
+    except Exception:
+        db.rollback()
+        db.query(AnnotationCopyDB).filter(AnnotationCopyDB.item_id == item.id, AnnotationCopyDB.user_id == current_user.id).delete(synchronize_session=False)
+        db.commit()
+        raise
+    db.query(AnnotationCopyDB).filter(AnnotationCopyDB.item_id == item.id, AnnotationCopyDB.user_id == current_user.id).update(
+        {AnnotationCopyDB.annotation_id: row.id}, synchronize_session=False)
+    db.commit()
+    _log_activity(current_user.id, current_user.username, "shared.annotation_copy", ref_id=item.id, chars=item.chars)
+    return {"annotation_id": row.id}
+
+
+@app.get("/api/shared/my-work")
+def my_shared_work(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("annotations.view"))):
+    """The user's own work that the admin shares now, and with how many people (never who)."""
+    now = _utc_now()
+    rows = (db.query(SharedAnnotationDB.id, SharedAnnotationDB.source, func.count(func.distinct(AnnotationShareRecipientDB.user_id)),
+                     func.min(AnnotationShareDB.created_at))
+            .join(AnnotationShareDB, AnnotationShareDB.item_id == SharedAnnotationDB.id)
+            .join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.share_id == AnnotationShareDB.id)
+            .filter(SharedAnnotationDB.owner_id == current_user.id, AnnotationShareDB.revoked_at.is_(None),
+                    or_(AnnotationShareDB.expires_at.is_(None), AnnotationShareDB.expires_at > now))
+            .group_by(SharedAnnotationDB.id, SharedAnnotationDB.source).all())
+    return {"items": [{"source": source, "users": int(n), "since": since} for _id, source, n, since in rows if n]}
+
+
+# ── the admin's side ────────────────────────────────────────────────────────
+def _find_item(db: Session, item_id: int) -> SharedAnnotationDB:
+    item = db.get(SharedAnnotationDB, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Shared annotation not found.")
+    return item
+
+
+def _clean_title(value: str, fallback: str) -> str:
+    title = " ".join((value or "").split()) or fallback
+    if len(title) > 120:
+        raise HTTPException(status_code=400, detail="The title can have at most 120 characters.")
+    return title
+
+
+@app.get("/api/admin/shared-annotations")
+def admin_list_shared_annotations(db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    now = _utc_now()
+    reach = dict(db.query(AnnotationShareDB.item_id, func.count(func.distinct(AnnotationShareRecipientDB.user_id)))
+                 .join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.share_id == AnnotationShareDB.id)
+                 .filter(AnnotationShareDB.revoked_at.is_(None), or_(AnnotationShareDB.expires_at.is_(None), AnnotationShareDB.expires_at > now))
+                 .group_by(AnnotationShareDB.item_id).all())
+    items = db.query(SharedAnnotationDB).order_by(SharedAnnotationDB.id.desc()).all()
+    return {"items": [{**_item_out(db, i, admin_view=True), "recipients": int(reach.get(i.id, 0))} for i in items]}
+
+
+@app.post("/api/admin/shared-annotations", status_code=201)
+def admin_make_shared_annotation(body: SharedAnnotationCreate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Take a copy of saved work, or of approved task work, to share. Taking it is logged first on the author's account."""
+    if (body.annotation_id is None) == (body.task_assignment_id is None):
+        raise HTTPException(status_code=400, detail="Choose saved work or task work (one of them).")
+    if len(body.note.strip()) > 500:
+        raise HTTPException(status_code=400, detail="The note can have at most 500 characters.")
+    if body.annotation_id is not None:
+        row = db.get(AnnotationDB, body.annotation_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Annotation not found")
+        try:
+            doc = ner_collection.find_one({"annotation_id": row.id})
+        except PyMongoError as e:
+            logger.error(f"MongoDB read failed ({type(e).__name__})")
+            raise HTTPException(status_code=503, detail="NER store unavailable.")
+        entities = (doc or {}).get("ner_tags") or []
+        owner_id, source = row.user_id, f"saved work #{row.id}"
+        original, translated, src, tgt = row.original_text or "", row.translated_text, row.source_lang, row.target_lang
+    else:
+        a, t, _u = _find_assignment(db, body.task_assignment_id)
+        if a.status != "approved":
+            raise HTTPException(status_code=400, detail="Only approved task work can be shared.")
+        entities = json.loads(a.draft_entities or "[]")
+        owner_id, source = a.user_id, f"task: {t.title}"[:160]
+        original, translated, src, tgt = t.text, a.draft_translation, t.source_lang, t.target_lang
+    if not original.strip():
+        raise HTTPException(status_code=400, detail="This work has no text.")
+    owner = db.get(UserDB, owner_id) if owner_id is not None else None
+    title = _clean_title(body.title, "Shared example")
+    # logged first, before this session writes anything (SQLite has one writer at a time, and the log uses its own connection)
+    if not _log_activity(owner.id if owner else None, owner.username if owner else "unknown", "admin.annotation_snapshot", actor=admin.username,
+                         ref_id=body.annotation_id if body.annotation_id is not None else f"task-work-{body.task_assignment_id}", details=source):
+        raise HTTPException(status_code=503, detail="This could not be logged, so nothing was copied. Please try again.")
+    item = SharedAnnotationDB(owner_id=owner_id, source=source, source_annotation_id=body.annotation_id, title=title,
+                              note=body.note.strip() or None, show_author=body.show_author, original_text=original, translated_text=translated,
+                              entities=json.dumps(entities, ensure_ascii=False), entity_count=len(entities), source_lang=src, target_lang=tgt,
+                              chars=len(original), created_by=admin.username, created_at=_utc_now())
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return {**_item_out(db, item, admin_view=True), "recipients": 0}
+
+
+@app.get("/api/admin/shared-annotations/{item_id}")
+def admin_shared_annotation_details(item_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    item = _find_item(db, item_id)
+    shares = db.query(AnnotationShareDB).filter(AnnotationShareDB.item_id == item_id).order_by(AnnotationShareDB.id.desc()).all()
+    rows = (db.query(AnnotationShareRecipientDB, UserDB).join(UserDB, UserDB.id == AnnotationShareRecipientDB.user_id)
+            .filter(AnnotationShareRecipientDB.share_id.in_([s.id for s in shares])).all()) if shares else []
+    groups = {g.id: g.name for g in db.query(UserGroupDB).all()}
+    people: dict = {}
+    for r, u in rows:
+        entry = people.setdefault(u.id, {"user": u, "via": set()})
+        entry["via"].add("all users" if r.source_key == "all" else "chosen" if r.source_key == "user" else f"group: {groups.get(r.group_id, '(deleted)')}")
+    recipients = []
+    for uid, entry in people.items():
+        access = _annotation_access(db, entry["user"], item_id)
+        recipients.append({"id": uid, "username": entry["user"].username, "via": sorted(entry["via"]), "can_view": bool(access),
+                           "can_copy": bool(access and access["copy"])})
+    now = _utc_now()
+    return {**_item_out(db, item, admin_view=True), "preview": item.original_text[:300],
+            "shares": [{"id": s.id, "can_copy": s.can_copy, "expires_at": s.expires_at, "recipient_count": s.recipient_count, "created_by": s.created_by,
+                        "created_at": s.created_at, "revoked_at": s.revoked_at,
+                        "active": s.revoked_at is None and (s.expires_at is None or s.expires_at > now)} for s in shares],
+            "recipients": sorted(recipients, key=lambda x: x["username"].lower())}
+
+
+@app.patch("/api/admin/shared-annotations/{item_id}")
+def admin_update_shared_annotation(item_id: int, body: SharedAnnotationUpdate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Title, note and whether the author's name is shown. The copied work itself never changes."""
+    item = _find_item(db, item_id)
+    if body.title is not None:
+        item.title = _clean_title(body.title, item.title)
+    if body.note is not None:
+        if len(body.note.strip()) > 500:
+            raise HTTPException(status_code=400, detail="The note can have at most 500 characters.")
+        item.note = body.note.strip() or None
+    if body.show_author is not None:
+        item.show_author = body.show_author
+    db.commit()
+    db.refresh(item)
+    _log_activity(admin.id, admin.username, "admin.annotation_update", ref_id=item_id)
+    return _item_out(db, item, admin_view=True)
+
+
+def _delete_items(db: Session, item_ids: list) -> set:
+    """Delete shared annotations with their shares (not the copies users made into their History). Returns the users who lost access."""
+    if not item_ids:
+        return set()
+    share_ids = [r[0] for r in db.query(AnnotationShareDB.id).filter(AnnotationShareDB.item_id.in_(item_ids))]
+    affected = set()
+    if share_ids:
+        affected = {r[0] for r in db.query(AnnotationShareRecipientDB.user_id).filter(AnnotationShareRecipientDB.share_id.in_(share_ids))}
+        db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.share_id.in_(share_ids)).delete(synchronize_session=False)
+        db.query(AnnotationShareDB).filter(AnnotationShareDB.id.in_(share_ids)).delete(synchronize_session=False)
+    db.query(AnnotationCopyDB).filter(AnnotationCopyDB.item_id.in_(item_ids)).delete(synchronize_session=False)
+    db.query(SharedAnnotationDB).filter(SharedAnnotationDB.id.in_(item_ids)).delete(synchronize_session=False)
+    return affected
+
+
+@app.delete("/api/admin/shared-annotations/{item_id}")
+def admin_delete_shared_annotation(item_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the copy and every share of it. Copies users made into their History stay; the original work is not touched."""
+    _find_item(db, item_id)
+    affected = _delete_items(db, [item_id])
+    db.commit()
+    _log_activity(admin.id, admin.username, "admin.annotation_delete", ref_id=item_id, details=f"{len(affected)} user(s) lost access")
+    return {"message": "Deleted.", "users_lost_access": len(affected)}
+
+
+def _plan_annotation_share(db: Session, item: SharedAnnotationDB, body: AnnotationShareBody) -> dict:
+    """As _plan_share for files: who gets it, who cannot (and why), who can only view."""
+    sources, groups, everyone = _collect_recipients(db, body.user_ids, body.group_ids, body.all_users)
+    expires_at = _last_day_utc(body.expires_on, "the last day of access")
+    recipients, excluded, limited = [], [], []
+    for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
+        u = everyone[uid]
+        if _is_admin(u):
+            if ("user", None) in sources[uid]:
+                excluded.append({"id": uid, "username": u.username, "reason": "The admin sees everything shared."})
+            continue
+        perms = _permissions(u)
+        if "shared.view" not in perms:
+            excluded.append({"id": uid, "username": u.username, "reason": _STATE_REASONS.get(_access_state(u), "No permission to see shared items")})
+            continue
+        via = sorted("chosen" if k == "user" else "all users" if k == "all" else f"group: {groups[g]}" for k, g in sources[uid])
+        recipients.append({"id": uid, "username": u.username, "via": via, "sources": sorted(sources[uid], key=lambda s: s[0])})
+        if body.can_copy and "annotations.save" not in perms:
+            limited.append({"id": uid, "username": u.username, "reason": "cannot copy (account policy)"})
+    digest = hashlib.sha256(json.dumps(["annotation", item.id, body.can_copy, expires_at, [[r["id"], r["sources"]] for r in recipients],
+                                        [e["id"] for e in excluded]], default=str).encode()).hexdigest()
+    return {"recipients": recipients, "excluded": excluded, "limited": limited, "expires_at": expires_at, "fingerprint": digest}
+
+
+@app.post("/api/admin/shared-annotations/{item_id}/share/preview")
+def admin_preview_annotation_share(item_id: int, body: AnnotationShareBody, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    return _public_plan(_plan_annotation_share(db, _find_item(db, item_id), body))
+
+
+@app.post("/api/admin/shared-annotations/{item_id}/share", status_code=201)
+def admin_share_annotation(item_id: int, body: AnnotationShareBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Send it exactly to the people the preview showed. Users who join later do not get it."""
+    item = _find_item(db, item_id)
+    plan = _plan_annotation_share(db, item, body)
+    if body.fingerprint != plan["fingerprint"]:
+        raise HTTPException(status_code=409, detail="The list of recipients changed since the preview. Please look at the new preview and send again.")
+    if not plan["recipients"]:
+        raise HTTPException(status_code=400, detail="Nobody in this choice can receive it.")
+    now = _utc_now()
+    share = AnnotationShareDB(item_id=item_id, can_copy=body.can_copy, expires_at=plan["expires_at"], recipient_count=len(plan["recipients"]),
+                              created_by=admin.username, created_at=now)
+    db.add(share)
+    db.flush()
+    for r in plan["recipients"]:
+        for key, gid in r["sources"]:
+            db.add(AnnotationShareRecipientDB(share_id=share.id, user_id=r["id"], source_key=key, group_id=gid, added_at=now))
+    db.commit()
+    for r in plan["recipients"]:
+        _log_activity(r["id"], r["username"], "admin.annotation_share", actor=admin.username, ref_id=item_id,
+                      details=f"share #{share.id}: view" + (" + copy" if body.can_copy else "") + (f", until {body.expires_on}" if body.expires_on else ""))
+    return {"share_id": share.id, "recipients": len(plan["recipients"]), "excluded": len(plan["excluded"])}
+
+
+@app.post("/api/admin/annotation-shares/{share_id}/revoke")
+def admin_revoke_annotation_share(share_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    share = db.get(AnnotationShareDB, share_id)
+    if share is None:
+        raise HTTPException(status_code=404, detail="Share not found.")
+    if share.revoked_at:
+        return {"message": "This share has already ended."}
+    share.revoked_at = _utc_now()
+    people = {r[0]: r[1] for r in db.query(UserDB.id, UserDB.username).join(AnnotationShareRecipientDB, AnnotationShareRecipientDB.user_id == UserDB.id)
+              .filter(AnnotationShareRecipientDB.share_id == share_id)}
+    db.commit()
+    for uid, name in people.items():
+        _log_activity(uid, name, "admin.annotation_unshare", actor=admin.username, ref_id=share.item_id, details=f"share #{share_id} ended")
+    return {"message": "Share ended.", "users": len(people)}
+
+
+@app.delete("/api/admin/shared-annotations/{item_id}/recipients/{user_id}")
+def admin_remove_annotation_recipient(item_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    _find_item(db, item_id)
+    username = _find_user(db, user_id).username
+    share_ids = [r[0] for r in db.query(AnnotationShareDB.id).filter(AnnotationShareDB.item_id == item_id)]
+    removed = db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.share_id.in_(share_ids),
+                                                          AnnotationShareRecipientDB.user_id == user_id).delete(synchronize_session=False) if share_ids else 0
+    db.commit()
+    if not removed:
+        raise HTTPException(status_code=404, detail="This user has no share of this item.")
+    _log_activity(user_id, username, "admin.annotation_unshare", actor=admin.username, ref_id=item_id, details="all shares of this item ended for this user")
+    return {"message": f"@{username} can no longer see this item."}
+
+
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(
     user_id: int,
@@ -4617,6 +5042,9 @@ def admin_delete_user(
     db.query(GroupMemberDB).filter(GroupMemberDB.user_id == user_id).delete()
     db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == user_id).delete()
     db.query(TaskAssignmentDB).filter(TaskAssignmentDB.user_id == user_id).delete()
+    db.query(AnnotationShareRecipientDB).filter(AnnotationShareRecipientDB.user_id == user_id).delete()
+    db.query(AnnotationCopyDB).filter(AnnotationCopyDB.user_id == user_id).delete()
+    _delete_items(db, [r[0] for r in db.query(SharedAnnotationDB.id).filter(SharedAnnotationDB.owner_id == user_id)])     # their work, shared or not
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()

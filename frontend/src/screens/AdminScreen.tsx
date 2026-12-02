@@ -11,8 +11,9 @@ import AdminUserDetails from '../components/AdminUserDetails';
 import AdminGroups from '../components/AdminGroups';
 import AdminFiles from '../components/AdminFiles';
 import AdminTasks from '../components/AdminTasks';
+import AdminSharedWork from '../components/AdminSharedWork';
 
-type AdminTab = 'users' | 'groups' | 'files' | 'tasks' | 'requests' | 'logs' | 'annotations';
+type AdminTab = 'users' | 'groups' | 'files' | 'tasks' | 'sharedwork' | 'requests' | 'logs' | 'annotations';
 
 interface OverviewStats {
   total_users: number;
@@ -116,6 +117,7 @@ export default function AdminScreen() {
   const [annotations, setAnnotations] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [detailsId, setDetailsId] = useState<number | null>(null);     // the user whose details are open
+  const [sharedOpen, setSharedOpen] = useState<number | null>(null);   // a shared copy to open in "Shared work"
   const [version, setVersion] = useState(0);                            // makes the open details load again
 
   const [search, setSearch] = useState('');
@@ -507,6 +509,9 @@ export default function AdminScreen() {
           <TouchableOpacity style={[styles.tabBtn, tab === 'tasks' && styles.tabBtnActive]} onPress={() => setTab('tasks')}>
             <Text style={[styles.tabBtnText, tab === 'tasks' && styles.tabBtnTextActive]}>Tasks</Text>
           </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'sharedwork' && styles.tabBtnActive]} onPress={() => { setSharedOpen(null); setTab('sharedwork'); }}>
+            <Text style={[styles.tabBtnText, tab === 'sharedwork' && styles.tabBtnTextActive]}>Shared work</Text>
+          </TouchableOpacity>
           <TouchableOpacity style={[styles.tabBtn, tab === 'requests' && styles.tabBtnActive]} onPress={() => setTab('requests')}>
             <Text style={[styles.tabBtnText, tab === 'requests' && styles.tabBtnTextActive]}>
               Rent Requests {overview?.pending_rent_requests ? `(${overview.pending_rent_requests})` : ''}
@@ -526,7 +531,8 @@ export default function AdminScreen() {
         {/* GROUPS */}
         {tab === 'groups' ? <AdminGroups key={version} token={token} showToast={showToast} /> : null}
         {tab === 'files' ? <AdminFiles key={version} token={token} showToast={showToast} /> : null}
-        {tab === 'tasks' ? <AdminTasks key={version} token={token} showToast={showToast} /> : null}
+        {tab === 'tasks' ? <AdminTasks key={version} token={token} showToast={showToast} onShared={(id) => { setSharedOpen(id); setTab('sharedwork'); }} /> : null}
+        {tab === 'sharedwork' ? <AdminSharedWork key={version} token={token} showToast={showToast} openId={sharedOpen} /> : null}
 
         {/* ONE USER'S DETAILS */}
         {tab === 'users' && detailsId !== null ? (
@@ -806,6 +812,16 @@ export default function AdminScreen() {
                   </View>
                   <Text style={styles.noteLine} numberOfLines={2}>{a.original_text}</Text>
                   {a.translated_text ? <Text style={[styles.email, { marginTop: 4 }]} numberOfLines={2}>→ {a.translated_text}</Text> : null}
+                  <TouchableOpacity style={[styles.filterPill, { alignSelf: 'flex-start', marginTop: 8 }]}
+                    onPress={async () => {
+                      try {
+                        const r = await axios.post(`${BACKEND_URL}/api/admin/shared-annotations`, { annotation_id: a.id, title: `Example #${a.id}` }, authHeaders());
+                        showToast('A copy was made. Now choose who gets it.', 'success');
+                        setSharedOpen(r.data.id); setTab('sharedwork');
+                      } catch (err: any) { showToast(err?.response?.data?.detail || 'Could not share it', 'error'); }
+                    }}>
+                    <Text style={styles.filterPillText}>Share as example</Text>
+                  </TouchableOpacity>
                 </View>
               ))
             )}

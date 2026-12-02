@@ -85,7 +85,7 @@ function AppInner() {
     history:  { title: 'Annotation History', sub: 'Browse, search and export your saved annotations' },
     review:   { title: 'Human Verification Queue', sub: 'Review, edit and approve or reject saved annotations' },
     tasks:    { title: 'My Tasks', sub: 'Work the administrator gave you' },
-    shared:   { title: 'Shared with me', sub: 'Files the administrator shared with you' },
+    shared:   { title: 'Shared with me', sub: 'Files and work the administrator shared with you' },
     rent:     { title: 'My Access & ID Rent', sub: 'See what your account can do, your rental limits, and request a rental or renewal' },
     admin:    { title: 'Admin Panel', sub: 'Manage user accounts, generate rental IDs, approve requests and view logs' },
   };

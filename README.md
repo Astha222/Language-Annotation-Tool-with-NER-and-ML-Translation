@@ -93,9 +93,9 @@ Every account has only the access the administrator gives it (least privilege). 
 
 * **Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` first** (see above). A new account can do nothing until the admin approves it
   (Admin Panel > Users & IDs > *Waiting for approval* > *Approve...*), so without an admin nobody can use a new installation.
-* **Policies:** *Viewer* (can only see files the admin shares), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
+* **Policies:** *Viewer* (can only see files and work the admin shares), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
   reviewing and deleting own annotations, and tasks). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
-  *See files shared by the admin* is also an extra for every policy except Viewer, which already has it, and *Download shared files* needs it. Both are off by default.
+  *See items shared by the admin* is also an extra for every policy except Viewer, which already has it, and *Download shared files* needs it. Both are off by default.
   *Work on tasks* is an extra for NER only and Translate only (off by default); Annotator has it and Viewer cannot have it.
   The rules are in [`backend/access_policy.py`](backend/access_policy.py).
 * **Upgrading:** accounts that already exist keep what they could do (Annotator with upload and export, but no shared files; Annotator includes tasks, which reach a user only when the admin gives them). Review them in the admin panel. An ID that was
@@ -112,7 +112,7 @@ Every account has only the access the administrator gives it (least privilege). 
 * **User details** (Admin Panel > click a username): status, last login, groups, usage and activity for chosen dates (whole days in Indian time), and saved work.
 * **Account control:** *Force logout* ends all logins of an account (the user can log in again). *Disable* stops logins, keeps all data, and can have a reason that only
   the admin sees. *Delete* removes the account and its saved work for ever, and the server asks for the exact username (`confirm_username`).
-* **Groups** (Admin Panel > Groups) are lists of users for sending files and tasks to them. A user can be in several groups. **A group gives no permission**,
+* **Groups** (Admin Panel > Groups) are lists of users for sending files, tasks and shared work to them. A user can be in several groups. **A group gives no permission**,
   users cannot see groups, the admin cannot be a member, and deleting a group keeps its members and their data.
 * **Shared files** (Admin Panel > Files): the admin stores a file (the same types as documents, at most 50 MB) with a title, and sends it to chosen users, groups or all users.
   Sending gives no permission: a user gets the file only if their account may see shared files, and the preview lists who will and will not get it, with the reason.
@@ -130,6 +130,12 @@ Every account has only the access the administrator gives it (least privilege). 
   The admin opens the work (logged first, like the full text of saved work), then approves it, which is final, or sends it back with a comment.
   Leaving a group does not take a task away; the admin can remove a user from a task, cancel the task (users no longer see it) or delete it.
   *Download status (CSV)* lists each user's progress, without the text. The admin has no *My Tasks* and no *Shared with me*: the Admin Panel shows everything.
+* **Shared work** (Admin Panel > Shared work): the admin presses *Share as example* on saved work in All Outputs, or on approved task work, and a
+  read-only **copy** is made (taking it is logged on the author's account first). Later changes to the original do not change the copy; deleting the
+  author's account deletes it. It is sent like a file (users, groups, all users, preview, last day, end, remove a person) and needs *See items
+  shared by the admin*. Users find it under *Shared with me*: text, entities and translation in pages. The author's name is hidden unless the admin
+  shows it. A share can allow *Copy into their History* (off by default; needs *Save own annotations*; once per item; it is not an analysis, so a
+  rented ID uses no usage), and a copy in the History stays when access ends. Authors see in *My Access* how many people see their work, never who.
 * **Export** is a feature that can be switched off, not copy protection: people can still copy what they are allowed to see.
 
 ## Changing or adding an NER model

@@ -66,7 +66,7 @@ export default function AccessPicker({ catalog, policy, extras, onChange, allowN
             })}
           </View>
           {extras.includes('files.download') && !extras.includes('shared.view') && !current.permissions.some((p) => p.key === 'shared.view') ? (
-            <Text style={styles.hint}>Download needs "See files shared by the admin" as well.</Text>
+            <Text style={styles.hint}>Download needs "See items shared by the admin" as well.</Text>
           ) : null}
         </>
       ) : null}

@@ -155,7 +155,7 @@ def test_a_waiting_account_is_refused_by_every_route_except_its_own_status(clien
         if (method, path) in PUBLIC | OWN_STATUS:
             continue
         url = path.replace("{doc_id}", "0" * 32).replace("{job_id}", "0" * 32).replace("{file_id}", "1").replace("{share_id}", "1")
-        for part in ("{annotation_id}", "{user_id}", "{req_id}", "{group_id}", "{task_id}", "{assignment_id}"):
+        for part in ("{annotation_id}", "{user_id}", "{req_id}", "{group_id}", "{task_id}", "{assignment_id}", "{item_id}"):
             url = url.replace(part, "1")
         assert "{" not in url, f"unknown path parameter in {path}"
         assert client.request(method, url).status_code == 401, f"{method} {path} without a login"

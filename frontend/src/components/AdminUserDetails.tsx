@@ -62,6 +62,13 @@ const ACTION_LABELS: Record<string, string> = {
   'task.run': 'Ran a task analysis',
   'task.save': 'Saved task work',
   'task.submit': 'Submitted task work',
+  'admin.annotation_snapshot': 'Admin copied this work to share it',
+  'admin.annotation_update': 'Admin changed shared work',
+  'admin.annotation_delete': 'Admin deleted shared work',
+  'admin.annotation_share': 'Shared work was sent to the account',
+  'admin.annotation_unshare': 'Access to shared work ended',
+  'shared.annotation_view': 'Opened shared work',
+  'shared.annotation_copy': 'Copied shared work into History',
 };
 const actionLabel = (a: string) => ACTION_LABELS[a] || a.replace('admin.', 'Admin: ').replace(/[._]/g, ' ');
 

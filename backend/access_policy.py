@@ -19,7 +19,7 @@ PERMISSIONS = {
     "annotations.edit": "Edit, review and delete own annotations",
     "documents.upload": "Upload documents",
     "export.use":       "Export own annotations",
-    "shared.view":      "See files shared by the admin",
+    "shared.view":      "See items shared by the admin",
     "files.download":   "Download shared files",
     "tasks.work":       "Work on tasks the admin assigns",
 }
@@ -111,7 +111,7 @@ def validate(policy: str, extras: Iterable[str]) -> List[str]:
     for x in EXTRAS:
         if x in chosen and not extra_allowed(policy, x, chosen):
             if x == "files.download" and accepts_extras(policy):
-                raise ValueError("Download needs 'See files shared by the admin' as well.")
+                raise ValueError("Download needs 'See items shared by the admin' as well.")
             raise ValueError(f"'{PERMISSIONS[x]}' cannot be added to the policy '{label(policy)}'.")
     return [x for x in EXTRAS if x in chosen]
 

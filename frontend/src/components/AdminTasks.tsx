@@ -13,7 +13,7 @@ export const STATUS_LABEL: Record<string, string> = {
 };
 const ENTITIES_PER_PAGE = 30;
 
-export default function AdminTasks({ token, showToast }: { token: string | null; showToast: ShowToast }) {
+export default function AdminTasks({ token, showToast, onShared }: { token: string | null; showToast: ShowToast; onShared?: (id: number) => void }) {
   const url = `${BACKEND_URL}/api/admin/tasks`;
   const auth = { headers: { Authorization: `Bearer ${token}` } };
   const targets = offeredLanguages(useLanguageTable());
@@ -121,6 +121,16 @@ export default function AdminTasks({ token, showToast }: { token: string | null;
           </Text>
           <Text style={[ui.small, { marginTop: 4 }]}>Opening this work was written in the activity log.</Text>
           {work.review_comment ? <Text style={[ui.text, { marginTop: 6 }]}>{`Your comment: ${work.review_comment}`}</Text> : null}
+          {work.status === 'approved' && onShared ? (
+            <TouchableOpacity style={[ui.btn, { alignSelf: 'flex-start', marginTop: 8 }, busy && ui.off]} disabled={busy}
+              onPress={() => run(async () => {
+                const r = await axios.post(`${BACKEND_URL}/api/admin/shared-annotations`, { task_assignment_id: work.id, title: open.title }, auth);
+                showToast('A copy was made. Now choose who gets it.', 'success');
+                onShared(r.data.id);
+              }, 'Could not share it')}>
+              <Text style={ui.btnText}>Share as example</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
         {open.kind !== 'translate' ? (
           <View style={ui.card}>
