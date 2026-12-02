@@ -154,7 +154,7 @@ def test_a_waiting_account_is_refused_by_every_route_except_its_own_status(clien
     for method, path in _routes(main_module):
         if (method, path) in PUBLIC | OWN_STATUS:
             continue
-        url = path.replace("{doc_id}", "0" * 32).replace("{job_id}", "0" * 32)
+        url = path.replace("{doc_id}", "0" * 32).replace("{job_id}", "0" * 32).replace("{file_id}", "1").replace("{share_id}", "1")
         for part in ("{annotation_id}", "{user_id}", "{req_id}", "{group_id}"):
             url = url.replace(part, "1")
         assert "{" not in url, f"unknown path parameter in {path}"
@@ -556,7 +556,8 @@ def test_existing_accounts_keep_their_access_and_later_ones_do_not(main_module, 
     con = sqlite3.connect(path)
     rows = dict((name, (policy, extras)) for name, policy, extras in con.execute("SELECT username, access_policy, access_extras FROM users"))
     con.close()
-    assert access_policy.permissions_for(rows["old"][0], access_policy.parse_extras(rows["old"][1])) >= set(access_policy.PERMISSIONS)
+    kept = access_policy.permissions_for(rows["old"][0], access_policy.parse_extras(rows["old"][1]))
+    assert kept == set(access_policy.PERMISSIONS) - {"shared.view", "files.download"} | {"tasks.work"}      # the step 3 permissions are not given
     assert rows["new"][0] is None and access_policy.permissions_for(rows["new"][0]) == frozenset()
 
 

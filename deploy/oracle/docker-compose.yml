@@ -16,6 +16,7 @@ services:
       MONGO_DB: annotationtool
       HF_HOME: /data/huggingface          # models are downloaded once and kept on the volume
       DOC_DIR: /data/docs                 # uploaded documents survive a restart, so interrupted jobs can resume
+      FILE_DIR: /data/files               # files the admin stores for sharing (back them up with the database)
       RESULT_CACHE_PATH: /data/results.sqlite
     volumes:
       - backend-data:/data

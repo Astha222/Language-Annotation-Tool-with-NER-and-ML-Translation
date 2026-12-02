@@ -106,9 +106,9 @@ export default function AdminGroups({ token, showToast }: { token: string | null
         <View style={ui.card}>
           <TouchableOpacity style={[ui.btn, { alignSelf: 'flex-start' }]} onPress={() => setOpen(null)}><Text style={ui.btnText}>‹ All groups</Text></TouchableOpacity>
           <Text style={ui.label}>Group name</Text>
-          <TextInput style={ui.input} value={name} onChangeText={setName} maxLength={60} placeholder="Group name" />
+          <TextInput placeholderTextColor="#a78bfa" style={ui.input} value={name} onChangeText={setName} maxLength={60} placeholder="Group name" />
           <Text style={ui.label}>Description (optional)</Text>
-          <TextInput style={ui.input} value={about} onChangeText={setAbout} maxLength={300} placeholder="Group description" />
+          <TextInput placeholderTextColor="#a78bfa" style={ui.input} value={about} onChangeText={setAbout} maxLength={300} placeholder="Group description" />
           <View style={[ui.row, { marginTop: 10 }]}>
             <TouchableOpacity style={[ui.btn, ui.primary, (busy || !name.trim()) && ui.off]} disabled={busy || !name.trim()} onPress={save}>
               <Text style={[ui.btnText, ui.primaryText]}>Save group</Text>
@@ -145,7 +145,7 @@ export default function AdminGroups({ token, showToast }: { token: string | null
         <View style={ui.card}>
           <Text style={ui.heading}>Add users</Text>
           <View style={[ui.row, { alignItems: 'center' }]}>
-            <TextInput style={[ui.input, { flexGrow: 1, flexBasis: 180 }]} value={search} onChangeText={setSearch} autoCapitalize="none"
+            <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { flexGrow: 1, flexBasis: 180 }]} value={search} onChangeText={setSearch} autoCapitalize="none"
               placeholder="Search users to add" onSubmitEditing={findUsers} />
             <TouchableOpacity style={[ui.btn, busy && ui.off]} disabled={busy} onPress={findUsers}><Text style={ui.btnText}>Find users</Text></TouchableOpacity>
           </View>
@@ -179,8 +179,8 @@ export default function AdminGroups({ token, showToast }: { token: string | null
         <Text style={ui.small}>
           A group is a list of users for sending things to them (sending comes in a later version). It gives no permission, and users cannot see it.
         </Text>
-        <TextInput style={[ui.input, { marginTop: 10 }]} value={newName} onChangeText={setNewName} maxLength={60} placeholder="New group name" />
-        <TextInput style={[ui.input, { marginTop: 8 }]} value={newAbout} onChangeText={setNewAbout} maxLength={300} placeholder="New group description (optional)" />
+        <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { marginTop: 10 }]} value={newName} onChangeText={setNewName} maxLength={60} placeholder="New group name" />
+        <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { marginTop: 8 }]} value={newAbout} onChangeText={setNewAbout} maxLength={300} placeholder="New group description (optional)" />
         <TouchableOpacity style={[ui.btn, ui.primary, { alignSelf: 'flex-start', marginTop: 10 }, (busy || !newName.trim()) && ui.off]}
           disabled={busy || !newName.trim()} onPress={create}>
           <Text style={[ui.btnText, ui.primaryText]}>Create group</Text>

@@ -9,11 +9,12 @@ import HomeScreen from './src/screens/HomeScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import ReviewScreen from './src/screens/ReviewScreen';
 import RentalScreen from './src/screens/RentalScreen';
+import SharedScreen from './src/screens/SharedScreen';
 import AdminScreen from './src/screens/AdminScreen';
 import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 
-type Tab = 'annotate' | 'history' | 'review' | 'rent' | 'admin';
+type Tab = 'annotate' | 'history' | 'review' | 'shared' | 'rent' | 'admin';
 
 const SIDEBAR_W = 230;
 const SIDEBAR_COLLAPSED = 0;
@@ -45,6 +46,7 @@ function AppInner() {
     if (can('ner.run') || can('translate.run')) base.push({ key: 'annotate', label: 'Annotate', letter: 'A' });
     if (can('annotations.view')) base.push({ key: 'history', label: 'History', letter: 'H' });
     if (can('annotations.edit')) base.push({ key: 'review', label: 'Review', letter: 'R' });
+    if (can('shared.view')) base.push({ key: 'shared', label: 'Shared with me', letter: 'S' });
     base.push({ key: 'rent', label: 'My Access', letter: 'M' });
     if (isAdmin) {
       base.push({ key: 'admin', label: 'Admin Panel', letter: 'P' });
@@ -79,6 +81,7 @@ function AppInner() {
     annotate: { title: 'Annotate & Translate', sub: 'Upload documents or paste text, detect entities, translate and verify output' },
     history:  { title: 'Annotation History', sub: 'Browse, search and export your saved annotations' },
     review:   { title: 'Human Verification Queue', sub: 'Review, edit and approve or reject saved annotations' },
+    shared:   { title: 'Shared with me', sub: 'Files the administrator shared with you' },
     rent:     { title: 'My Access & ID Rent', sub: 'See what your account can do, your rental limits, and request a rental or renewal' },
     admin:    { title: 'Admin Panel', sub: 'Manage user accounts, generate rental IDs, approve requests and view logs' },
   };
@@ -230,6 +233,7 @@ function AppInner() {
           {currentTab === 'annotate' ? <HomeScreen /> :
            currentTab === 'history'  ? <HistoryScreen /> :
            currentTab === 'review'   ? <ReviewScreen /> :
+           currentTab === 'shared'   ? <SharedScreen /> :
            currentTab === 'rent'     ? <RentalScreen /> :
            <AdminScreen />}
         </View>

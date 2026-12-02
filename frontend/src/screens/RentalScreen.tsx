@@ -32,9 +32,9 @@ const PERMISSION_LABELS: Record<string, string> = {
   'annotations.edit': 'Edit, review and delete your annotations',
   'documents.upload': 'Upload documents',
   'export.use': 'Export your annotations',
-  'shared.view': 'See items shared with you (coming later)',
+  'shared.view': 'See files shared with you',
   'tasks.work': 'Work on assigned tasks (coming later)',
-  'files.download': 'Download shared files (coming later)',
+  'files.download': 'Download shared files',
 };
 
 export default function RentalScreen() {

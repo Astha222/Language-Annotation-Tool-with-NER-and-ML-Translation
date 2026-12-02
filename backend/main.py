@@ -1,9 +1,9 @@
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel
-from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, case, func, or_
+from sqlalchemy import create_engine, Column, Integer, String, Text, ForeignKey, Float, Boolean, UniqueConstraint, case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from pymongo import MongoClient
@@ -200,6 +200,45 @@ class GroupMemberDB(Base):
     user_id  = Column(Integer, ForeignKey("users.id"), primary_key=True, index=True)
     added_at = Column(String(50), nullable=False)
 
+class SharedFileDB(Base):
+    """A file the admin keeps to share. The original and its text are in FILE_DIR under disk_name; the file name is stored only here."""
+    __tablename__ = "shared_files"
+    id            = Column(Integer, primary_key=True, index=True)
+    disk_name     = Column(String(32), unique=True, nullable=False)        # random; never comes from the upload
+    title         = Column(String(120), nullable=False)
+    description   = Column(String(500), nullable=True)
+    original_name = Column(String(200), nullable=False)
+    size_bytes    = Column(Integer, nullable=False)
+    text_bytes    = Column(Integer, nullable=False, default=0)
+    chars         = Column(Integer, nullable=False, default=0)
+    has_text      = Column(Boolean, nullable=False, default=False)        # False: no text could be read (e.g. a scanned PDF): download only
+    uploaded_by   = Column(String(100), nullable=False)
+    created_at    = Column(String(50), nullable=False)
+
+class FileShareDB(Base):
+    """One "send" of a file: what the recipients may do with it, and until when."""
+    __tablename__ = "file_shares"
+    id              = Column(Integer, primary_key=True, index=True)
+    file_id         = Column(Integer, ForeignKey("shared_files.id"), nullable=False, index=True)
+    can_analyze     = Column(Boolean, nullable=False, default=False)      # viewing is always included
+    can_download    = Column(Boolean, nullable=False, default=False)
+    expires_at      = Column(String(50), nullable=True)                   # UTC, fixed format; empty = no end
+    recipient_count = Column(Integer, nullable=False, default=0)
+    created_by      = Column(String(100), nullable=False)
+    created_at      = Column(String(50), nullable=False)
+    revoked_at      = Column(String(50), nullable=True)
+
+class FileShareRecipientDB(Base):
+    """Who got a share and why. Someone chosen directly and through two groups has three rows, so removing them from one group ends only that."""
+    __tablename__ = "file_share_recipients"
+    __table_args__ = (UniqueConstraint("share_id", "user_id", "source_key"),)
+    id         = Column(Integer, primary_key=True, index=True)
+    share_id   = Column(Integer, ForeignKey("file_shares.id"), nullable=False, index=True)
+    user_id    = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    source_key = Column(String(30), nullable=False)                       # "user" | "all" | "group:<id>"
+    group_id   = Column(Integer, nullable=True, index=True)
+    added_at   = Column(String(50), nullable=False)
+
 class AnnotationDB(Base):
     __tablename__ = "annotations"
     id              = Column(Integer, primary_key=True, index=True)
@@ -234,6 +273,7 @@ class JobDB(Base):
     attempts    = Column(Integer, default=1)              # 2 = restarted once after a server restart
     charged_analyses = Column(Integer, default=0)         # rental usage taken when the job started (what did not succeed is given back)
     charged_chars    = Column(Integer, default=0)
+    shared_file_id   = Column(Integer, nullable=True)         # set when the job analyses a file the admin shared
     created     = Column(Float)
     updated     = Column(Float)
 
@@ -251,6 +291,7 @@ _JOB_COLUMN_MIGRATIONS = [
     ("mode", "VARCHAR(16) DEFAULT 'both'"),
     ("charged_analyses", "INTEGER DEFAULT 0"),
     ("charged_chars",    "INTEGER DEFAULT 0"),
+    ("shared_file_id",   "INTEGER"),
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
@@ -386,6 +427,7 @@ def seed_admin_from_env():
         admin.disabled_reason = None
         db.flush()                                  # a new account gets its id here
         db.query(GroupMemberDB).filter(GroupMemberDB.user_id == admin.id).delete(synchronize_session=False)     # groups are for users only
+        db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == admin.id).delete(synchronize_session=False)   # the admin sees every file
         for other in db.query(UserDB).filter(UserDB.role == "admin", UserDB.id != admin.id).all():
             other.role = "user"
             logger.warning(f"'{other.username}' is no longer an admin: the only admin is ADMIN_USERNAME ('{admin.username}').")
@@ -503,6 +545,7 @@ async def lifespan(_app):
     configure_threads()
     await asyncio.to_thread(preload_models)         # requests are accepted only after this returns
     await asyncio.to_thread(recover_jobs)           # restart document jobs interrupted by the last shutdown (M6)
+    await asyncio.to_thread(clean_file_dir)
     cleaner = asyncio.create_task(_purge_activity_log_daily())
     yield
     cleaner.cancel()
@@ -515,7 +558,7 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 @app.middleware("http")
 async def reject_oversized_uploads(request: Request, call_next):
     """Refuse obviously oversized uploads from the Content-Length header, before reading the body."""
-    if request.method == "POST" and request.url.path == "/api/documents":
+    if request.method == "POST" and request.url.path in ("/api/documents", "/api/admin/files"):
         length = request.headers.get("content-length", "")
         if length.isdigit() and int(length) > MAX_UPLOAD_BYTES + 1_000_000:
             return JSONResponse(status_code=413, content={"detail": f"File too large (max {MAX_UPLOAD_MB} MB)."})
@@ -2196,16 +2239,20 @@ ACTIVE_JOB_STATES = ("queued", "running")
 MAX_JOB_ATTEMPTS = 2                # a job interrupted by a restart is restarted once automatically; after that the user restarts it
 JOB_SAVE_INTERVAL = 2.0             # seconds between progress writes (status changes are always written at once)
 _JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "mode", "status", "stage", "progress", "error",
-               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars")
+               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars", "shared_file_id")
 
-def _job_access_problem(user_id: int, mode: str) -> Optional[str]:
+def _job_access_problem(user_id: int, mode: str, shared_file_id: Optional[int] = None) -> Optional[str]:
     """Why this user may not run a document job now, or None. A job runs in the background, long after the request was checked."""
     db = SessionLocal()
     try:
         user = db.get(UserDB, user_id)
         if user is None:
             return "This account no longer exists."
-        needed = ["documents.upload", "annotations.save"]
+        if shared_file_id is not None:
+            access = _shared_access(db, user, shared_file_id)
+            if not access or not access["analyze"]:
+                return "You can no longer analyse this shared file."
+        needed = ["shared.view" if shared_file_id is not None else "documents.upload", "annotations.save"]
         needed += ["ner.run"] if mode in ("ner", "both") else []
         needed += ["translate.run"] if mode in ("translate", "both") else []
         try:
@@ -2221,7 +2268,7 @@ def _stop_jobs_without_access(user_id: int):
     with JOBS_LOCK:
         live = [j for j in JOBS.values() if j["user_id"] == user_id and j["status"] in ACTIVE_JOB_STATES]
     for job in live:
-        if _job_access_problem(user_id, job.get("mode") or "both"):
+        if _job_access_problem(user_id, job.get("mode") or "both", job.get("shared_file_id")):
             with JOBS_LOCK:
                 job["cancel"] = True
 
@@ -2267,7 +2314,7 @@ def _job_from_row(row: JobDB) -> dict:
             "target_lang": row.target_lang, "mode": row.mode or "both", "status": row.status, "stage": row.stage, "progress": row.progress or 0.0,
             "error": row.error, "warnings": json.loads(row.warnings or "[]"), "result": json.loads(row.result) if row.result else None,
             "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False,
-            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0}
+            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0, "shared_file_id": row.shared_file_id}
 
 def recover_jobs() -> dict:
     """At startup: jobs that were queued or running when the server stopped are restarted once from their saved document;
@@ -2533,7 +2580,7 @@ def _run_document_job(job_id: str):
 
     pool = None
     try:
-        problem = _job_access_problem(job["user_id"], mode)          # e.g. revoked while the job waited or the server restarted
+        problem = _job_access_problem(job["user_id"], mode, job.get("shared_file_id"))   # e.g. revoked while the job waited or the server restarted
         if problem:
             raise RuntimeError(problem)
         update(status="running", stage="Reading document", progress=0.01)
@@ -2685,6 +2732,9 @@ def _own_job(job_id: str, user_id: int) -> dict:
 @app.post("/api/documents/{doc_id}/analyze", status_code=202)
 def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("documents.upload", "annotations.save"))):
     meta, _ = _load_doc(doc_id, current_user.id)
+    return _start_document_job(current_user, doc_id, meta, req)
+
+def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: DocumentAnalyzeRequest, shared_file_id: Optional[int] = None) -> dict:
     mode = (req.mode or "both").lower().strip()
     if mode not in ("ner", "translate", "both"):
         raise HTTPException(status_code=400, detail="Invalid mode. Supported modes: 'ner', 'translate', 'both'.")
@@ -2703,7 +2753,7 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Dep
             "source_lang": req.source_lang, "target_lang": target_lang or "fr", "mode": mode,
             "status": "queued", "stage": "Queued", "progress": 0.0, "cancel": False,
             "error": None, "warnings": [], "result": None, "created": time.time(), "attempts": 1,
-            "charged_analyses": 0, "charged_chars": 0,
+            "charged_analyses": 0, "charged_chars": 0, "shared_file_id": shared_file_id,
         }
     try:
         if _reserve_usage(current_user, parts, parts * doc_chars):
@@ -3339,10 +3389,15 @@ def admin_update_group(group_id: int, body: GroupBody, db: Session = Depends(get
 def admin_delete_group(group_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
     """Delete the group only: its members and their data stay."""
     name = _find_group(db, group_id).name
+    affected = {r[0] for r in db.query(FileShareRecipientDB.user_id).filter(FileShareRecipientDB.group_id == group_id)}
+    ended = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.group_id == group_id).delete(synchronize_session=False)
     db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id).delete(synchronize_session=False)
     db.query(UserGroupDB).filter(UserGroupDB.id == group_id).delete(synchronize_session=False)
     _commit_group(db, "The group was changed at the same time. Please try again.")
-    _log_activity(admin.id, admin.username, "admin.group_delete", ref_id=group_id, details=name)
+    _log_activity(admin.id, admin.username, "admin.group_delete", ref_id=group_id,
+                  details=name + (f"; {ended} shared-file access(es) from this group ended" if ended else ""))
+    for uid in affected:
+        _stop_jobs_without_access(uid)
     return {"message": f"Group '{name}' deleted. Its members keep their accounts and data."}
 
 
@@ -3374,11 +3429,503 @@ def admin_add_group_members(group_id: int, body: GroupMembersBody, db: Session =
 def admin_remove_group_member(group_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
     name, username = _find_group(db, group_id).name, _find_user(db, user_id).username
     removed = db.query(GroupMemberDB).filter(GroupMemberDB.group_id == group_id, GroupMemberDB.user_id == user_id).delete(synchronize_session=False)
+    if not removed:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="This user is not in the group.")
+    # access that came through this group ends; access from other groups, direct shares or "all users" stays
+    ended = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.group_id == group_id, FileShareRecipientDB.user_id == user_id).delete(synchronize_session=False)
+    db.commit()
+    _log_activity(user_id, username, "admin.group_remove", actor=admin.username, ref_id=group_id,
+                  details=name + (f"; {ended} shared-file access(es) from this group ended" if ended else ""))
+    if ended:
+        _stop_jobs_without_access(user_id)
+    return {"removed": 1, "member_count": _member_count(db, group_id)}
+
+
+# =======================================================
+# SHARED FILES: the admin's file library, and what each user may do with a shared file
+# =======================================================
+# Kept for good, unlike uploads in DOC_DIR (which are deleted after a few hours). Point FILE_DIR at a persistent volume and back it up
+# together with the database.
+FILE_DIR = Path(os.getenv("FILE_DIR", "").strip() or Path(__file__).resolve().parent / "shared_files")
+FILE_DIR.mkdir(parents=True, exist_ok=True)
+SHARED_PAGE_CHARS = 5000
+MAX_SHARE_DAYS = 3650
+_FILE_LOCK = threading.Lock()                       # one stored-size check and insert at a time, so the total cannot pass the limit
+
+
+def _shared_limit_bytes() -> int:
+    try:
+        return int(float(os.getenv("SHARED_FILES_MAX_GB", "5")) * 1024 ** 3)
+    except ValueError:
+        return 5 * 1024 ** 3
+
+
+def _file_paths(f: SharedFileDB) -> tuple:
+    return FILE_DIR / f"{f.disk_name}.bin", FILE_DIR / f"{f.disk_name}.txt"
+
+
+def clean_file_dir() -> dict:
+    """At startup: delete uploads that never finished (older than an hour). Files without a database row are only reported: if the server is
+    pointed at another database by mistake, deleting them would destroy real files."""
+    cutoff, removed, unknown = time.time() - 3600, 0, 0
+    db = SessionLocal()
+    try:
+        known = {r[0] for r in db.query(SharedFileDB.disk_name)}
+    except Exception as e:
+        logger.warning(f"Could not check the shared files ({type(e).__name__})")
+        return {"removed": 0, "unknown": 0}
+    finally:
+        db.close()
+    for p in FILE_DIR.iterdir():
+        try:
+            if ".part" in p.name or ".upload" in p.name:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+            elif p.stem not in known:
+                unknown += 1
+        except OSError:
+            pass
+    if removed or unknown:
+        logger.warning(f"Shared files folder: {removed} unfinished upload(s) removed; {unknown} file(s) without a database row kept (check FILE_DIR and the database).")
+    return {"removed": removed, "unknown": unknown}
+
+
+def _active_shares(db: Session, user_id: int, file_id: Optional[int] = None):
+    """Shares that reach this user now: not revoked, not expired."""
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    q = (db.query(FileShareDB).join(FileShareRecipientDB, FileShareRecipientDB.share_id == FileShareDB.id)
+         .filter(FileShareRecipientDB.user_id == user_id, FileShareDB.revoked_at.is_(None),
+                 or_(FileShareDB.expires_at.is_(None), FileShareDB.expires_at > now)))
+    if file_id is not None:
+        q = q.filter(FileShareDB.file_id == file_id)
+    return q.distinct().all()
+
+
+def _shared_access(db: Session, user: UserDB, file_id: int) -> Optional[dict]:
+    """What this user may do with this file now. Both the account and at least one active share must allow it; None = nothing."""
+    perms = _permissions(user)
+    if "shared.view" not in perms:
+        return None
+    shares = _active_shares(db, user.id, file_id)
+    if not shares:
+        return None
+    ends = [s.expires_at for s in shares]
+    return {
+        "view": True,
+        "analyze": any(s.can_analyze for s in shares) and "annotations.save" in perms and bool({"ner.run", "translate.run"} & perms),
+        "download": any(s.can_download for s in shares) and "files.download" in perms,
+        "expires_at": None if None in ends else max(ends),
+        "shared_at": max(s.created_at for s in shares),
+    }
+
+
+def _file_for(db: Session, user: UserDB, file_id: int, need: str) -> tuple:
+    """(file, access) if the user may do `need` (view | analyze | download). A file the user cannot see does not exist for them."""
+    f = db.query(SharedFileDB).filter(SharedFileDB.id == file_id).first()
+    access = _shared_access(db, user, file_id) if f else None
+    if not access:
+        raise HTTPException(status_code=404, detail="File not found.")
+    if not access[need]:
+        raise HTTPException(status_code=403, detail="You may not do this with this file. Please contact the administrator.")
+    return f, access
+
+
+def _file_out(f: SharedFileDB) -> dict:
+    return {"id": f.id, "title": f.title, "description": f.description, "original_name": f.original_name, "size_bytes": f.size_bytes,
+            "chars": f.chars, "has_text": f.has_text, "created_at": f.created_at}
+
+
+def _download(f: SharedFileDB) -> FileResponse:
+    original, _ = _file_paths(f)
+    if not original.exists():
+        raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
+    # always saved, never opened in the browser: an HTML file or a macro must not run as part of this site
+    return FileResponse(original, media_type="application/octet-stream", filename=f.original_name,
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+
+# ── what users see ──────────────────────────────────────────────────────────
+class SharedAnalyzeRequest(BaseModel):
+    source_lang: str = "auto"
+    target_lang: Optional[str] = "fr"
+    mode: Optional[str] = "both"
+
+
+@app.get("/api/shared/files")
+def list_shared_files(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view"))):
+    """Files shared with this user, newest share first. Other recipients are never shown."""
+    ids = {s.file_id for s in _active_shares(db, current_user.id)}
+    out = []
+    for f in db.query(SharedFileDB).filter(SharedFileDB.id.in_(ids)).all() if ids else []:
+        access = _shared_access(db, current_user, f.id)
+        if access:
+            out.append({**_file_out(f), "can_analyze": access["analyze"] and f.has_text and f.chars <= MAX_DOC_CHARS,
+                        "can_download": access["download"], "expires_at": access["expires_at"], "shared_at": access["shared_at"]})
+    return {"files": sorted(out, key=lambda x: x["shared_at"], reverse=True)}
+
+
+@app.get("/api/shared/files/{file_id}/text")
+def read_shared_file(file_id: int, page: int = 1, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view"))):
+    """The text read from the file, in pages. The original file is never shown in the browser."""
+    f, _ = _file_for(db, current_user, file_id, "view")
+    if not f.has_text:
+        raise HTTPException(status_code=400, detail="No text could be read from this file (for example a scanned PDF). It can only be downloaded, if the administrator allows it.")
+    _, text_path = _file_paths(f)
+    try:
+        text = text_path.read_text(encoding="utf-8")
+    except OSError:
+        raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
+    pages = max(1, -(-len(text) // SHARED_PAGE_CHARS))
+    page = max(1, min(page, pages))
+    if page == 1:
+        _log_activity(current_user.id, current_user.username, "shared.view", ref_id=f.id)
+    return {"id": f.id, "title": f.title, "page": page, "pages": pages, "chars": len(text),
+            "text": text[(page - 1) * SHARED_PAGE_CHARS: page * SHARED_PAGE_CHARS]}
+
+
+@app.get("/api/shared/files/{file_id}/download")
+def download_shared_file(file_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("shared.view", "files.download"))):
+    f, _ = _file_for(db, current_user, file_id, "download")
+    response = _download(f)
+    _log_activity(current_user.id, current_user.username, "shared.download", ref_id=f.id)
+    return response
+
+
+@app.post("/api/shared/files/{file_id}/analyze", status_code=202)
+def analyze_shared_file(file_id: int, req: SharedAnalyzeRequest, db: Session = Depends(get_db),
+                        current_user: UserDB = Depends(require_permission("shared.view", "annotations.save"))):
+    """Analyse a shared file like an uploaded document. The result, with the text, is saved in the user's own history and stays there when
+    access to the file ends."""
+    f, _ = _file_for(db, current_user, file_id, "analyze")
+    if not f.has_text:
+        raise HTTPException(status_code=400, detail="No text could be read from this file, so it cannot be analysed.")
+    if f.chars > MAX_DOC_CHARS:
+        raise HTTPException(status_code=413, detail=f"This file has {f.chars:,} characters of text; the limit for an analysis is {MAX_DOC_CHARS:,}.")
+    _, text_path = _file_paths(f)
+    doc_id = uuid.uuid4().hex                       # a private copy for this job, like an uploaded document (deleted after a few hours)
+    try:
+        (DOC_DIR / f"{doc_id}.txt").write_text(text_path.read_text(encoding="utf-8"), encoding="utf-8")
+    except OSError:
+        raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
+    meta = {"user_id": current_user.id, "filename": f.original_name, "size": f.size_bytes, "chars": f.chars, "info": {}, "shared_file_id": f.id}
+    (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+    try:
+        started = _start_document_job(current_user, doc_id, meta,
+                                      DocumentAnalyzeRequest(source_lang=req.source_lang, target_lang=req.target_lang, mode=req.mode), shared_file_id=f.id)
+    except Exception:
+        for ext in (".txt", ".json"):
+            (DOC_DIR / f"{doc_id}{ext}").unlink(missing_ok=True)
+        raise
+    _log_activity(current_user.id, current_user.username, "shared.analyze", ref_id=f.id, chars=f.chars)
+    return started
+
+
+# ── the admin's library ─────────────────────────────────────────────────────
+class FileUpdate(BaseModel):
+    title:       Optional[str] = None
+    description: Optional[str] = None
+
+
+class ShareBody(BaseModel):
+    user_ids:     List[int] = []
+    group_ids:    List[int] = []
+    all_users:    bool = False
+    can_analyze:  bool = False
+    can_download: bool = False
+    expires_on:   Optional[str] = None             # the last day of access (Indian time), e.g. 2026-12-31; empty = no end
+    fingerprint:  Optional[str] = None             # from the preview: the list must not have changed
+
+
+def _find_file(db: Session, file_id: int) -> SharedFileDB:
+    f = db.query(SharedFileDB).filter(SharedFileDB.id == file_id).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="File not found.")
+    return f
+
+
+def _stored_bytes(db: Session) -> int:
+    return int(db.query(func.coalesce(func.sum(SharedFileDB.size_bytes + SharedFileDB.text_bytes), 0)).scalar() or 0)
+
+
+@app.get("/api/admin/files")
+def admin_list_files(search: str = "", db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    q = db.query(SharedFileDB)
+    if search.strip():
+        like = f"%{search.strip().lower()}%"
+        q = q.filter(or_(func.lower(SharedFileDB.title).like(like), func.lower(SharedFileDB.original_name).like(like)))
+    files = q.order_by(SharedFileDB.id.desc()).all()
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    reach = dict(db.query(FileShareDB.file_id, func.count(func.distinct(FileShareRecipientDB.user_id)))
+                 .join(FileShareRecipientDB, FileShareRecipientDB.share_id == FileShareDB.id)
+                 .filter(FileShareDB.revoked_at.is_(None), or_(FileShareDB.expires_at.is_(None), FileShareDB.expires_at > now))
+                 .group_by(FileShareDB.file_id).all())
+    return {"files": [{**_file_out(f), "recipients": int(reach.get(f.id, 0))} for f in files],
+            "stored_bytes": _stored_bytes(db), "limit_bytes": _shared_limit_bytes(), "max_file_bytes": MAX_UPLOAD_BYTES}
+
+
+@app.post("/api/admin/files", status_code=201)
+def admin_upload_file(file: UploadFile = File(...), title: str = Form(""), description: str = Form(""),
+                      db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Keep a file for sharing. Its text is read now; if none can be read the file can only be downloaded."""
+    name = Path(file.filename or "file").name[:200]
+    try:
+        ext = doc_extract.check_supported(name)
+    except doc_extract.ExtractionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    disk = uuid.uuid4().hex
+    upload, original, text_file = FILE_DIR / f"{disk}.upload{ext}", FILE_DIR / f"{disk}.bin", FILE_DIR / f"{disk}.txt"
+    keep = False
+    try:
+        size = 0
+        with open(upload, "wb") as out:
+            while True:
+                buf = file.file.read(1024 * 1024)
+                if not buf:
+                    break
+                size += len(buf)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail=f"File too large (max {MAX_UPLOAD_MB} MB).")
+                out.write(buf)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="The file is empty.")
+        try:
+            text, _info = doc_extract.extract_text(upload, name)
+        except doc_extract.ExtractionError:
+            text = ""
+        text_bytes = len(text.encode("utf-8"))
+        part = FILE_DIR / f"{disk}.txt.part"
+        part.write_text(text, encoding="utf-8")
+        with _FILE_LOCK:
+            if _stored_bytes(db) + size + text_bytes > _shared_limit_bytes():
+                raise HTTPException(status_code=413, detail="The storage limit for shared files is reached. Delete files you no longer need, "
+                                                            "or raise SHARED_FILES_MAX_GB on the server.")
+            os.replace(upload, original)
+            os.replace(part, text_file)
+            row = SharedFileDB(disk_name=disk, title=(" ".join(title.split()) or Path(name).stem or name)[:120],
+                               description=description.strip()[:500] or None, original_name=name, size_bytes=size,
+                               text_bytes=text_bytes, chars=len(text), has_text=bool(text.strip()), uploaded_by=admin.username,
+                               created_at=datetime.now(timezone.utc).isoformat())
+            db.add(row)
+            db.commit()
+            keep = True
+    finally:
+        if not keep:                                # nothing half-finished stays behind
+            db.rollback()
+            for p in (upload, original, text_file, FILE_DIR / f"{disk}.txt.part"):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    db.refresh(row)
+    out = {**_file_out(row), "recipients": 0}
+    _log_activity(admin.id, admin.username, "admin.file_upload", ref_id=row.id, chars=row.chars)
+    return out
+
+
+@app.get("/api/admin/files/{file_id}")
+def admin_file_details(file_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    """The file, every share of it, and who can use it now (with what each person may really do)."""
+    f = _find_file(db, file_id)
+    shares = db.query(FileShareDB).filter(FileShareDB.file_id == file_id).order_by(FileShareDB.id.desc()).all()
+    rows = (db.query(FileShareRecipientDB, UserDB).join(UserDB, UserDB.id == FileShareRecipientDB.user_id)
+            .filter(FileShareRecipientDB.share_id.in_([s.id for s in shares])).all()) if shares else []
+    groups = {g.id: g.name for g in db.query(UserGroupDB).all()}
+    people: dict = {}
+    for r, u in rows:
+        entry = people.setdefault(u.id, {"user": u, "via": set()})
+        entry["via"].add("all users" if r.source_key == "all" else "chosen" if r.source_key == "user" else f"group: {groups.get(r.group_id, '(deleted)')}")
+    recipients = []
+    for uid, entry in people.items():
+        access = _shared_access(db, entry["user"], file_id)
+        recipients.append({"id": uid, "username": entry["user"].username, "via": sorted(entry["via"]),
+                           "can_view": bool(access), "can_analyze": bool(access and access["analyze"]), "can_download": bool(access and access["download"])})
+    now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return {**_file_out(f), "uploaded_by": f.uploaded_by,
+            "shares": [{"id": s.id, "can_analyze": s.can_analyze, "can_download": s.can_download, "expires_at": s.expires_at,
+                        "recipient_count": s.recipient_count, "created_by": s.created_by, "created_at": s.created_at, "revoked_at": s.revoked_at,
+                        "active": s.revoked_at is None and (s.expires_at is None or s.expires_at > now)} for s in shares],
+            "recipients": sorted(recipients, key=lambda x: x["username"].lower())}
+
+
+@app.patch("/api/admin/files/{file_id}")
+def admin_update_file(file_id: int, body: FileUpdate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    f = _find_file(db, file_id)
+    if body.title is not None:
+        title = " ".join(body.title.split())
+        if not 1 <= len(title) <= 120:
+            raise HTTPException(status_code=400, detail="The title must have 1-120 characters.")
+        f.title = title
+    if body.description is not None:
+        f.description = body.description.strip()[:500] or None
+    db.commit()
+    db.refresh(f)
+    _log_activity(admin.id, admin.username, "admin.file_update", ref_id=file_id)
+    return _file_out(f)
+
+
+@app.delete("/api/admin/files/{file_id}")
+def admin_delete_file(file_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the file and every share of it. Results that users already saved from it stay in their history."""
+    f = _find_file(db, file_id)
+    paths = _file_paths(f)
+    share_ids = [r[0] for r in db.query(FileShareDB.id).filter(FileShareDB.file_id == file_id)]
+    affected = {r[0] for r in db.query(FileShareRecipientDB.user_id).filter(FileShareRecipientDB.share_id.in_(share_ids))} if share_ids else set()
+    if share_ids:
+        db.query(FileShareRecipientDB).filter(FileShareRecipientDB.share_id.in_(share_ids)).delete(synchronize_session=False)
+        db.query(FileShareDB).filter(FileShareDB.id.in_(share_ids)).delete(synchronize_session=False)
+    db.delete(f)
+    db.commit()
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"Could not delete a stored file ({type(e).__name__}); it is reported at the next start")
+    _log_activity(admin.id, admin.username, "admin.file_delete", ref_id=file_id, details=f"{len(affected)} user(s) lost access")
+    for uid in affected:
+        _stop_jobs_without_access(uid)
+    return {"message": "File deleted.", "users_lost_access": len(affected)}
+
+
+@app.get("/api/admin/files/{file_id}/download")
+def admin_download_file(file_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    f = _find_file(db, file_id)
+    response = _download(f)
+    _log_activity(admin.id, admin.username, "admin.file_download", ref_id=file_id)
+    return response
+
+
+def _plan_share(db: Session, f: SharedFileDB, body: ShareBody) -> dict:
+    """Who would get this share, who cannot, and who could only view. The same answer for the same data, so a send can check that
+    nothing changed since the preview."""
+    if not (body.user_ids or body.group_ids or body.all_users):
+        raise HTTPException(status_code=400, detail="Choose at least one user, a group or all users.")
+    if len(set(body.user_ids)) > 1000 or len(set(body.group_ids)) > 200:
+        raise HTTPException(status_code=400, detail="Too many users or groups at once.")
+    expires_at = None
+    if body.expires_on:
+        try:
+            last = date.fromisoformat(body.expires_on)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Use a date like 2026-12-31 for the last day of access.")
+        today = datetime.now(IST).date()
+        if not today <= last <= today + timedelta(days=MAX_SHARE_DAYS):
+            raise HTTPException(status_code=400, detail=f"The last day must be between today and {MAX_SHARE_DAYS} days from now.")
+        expires_at = datetime.combine(last + timedelta(days=1), day_time.min, IST).astimezone(timezone.utc).isoformat(timespec="microseconds")
+    sources: dict = {}
+    users = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(body.user_ids))).all()} if body.user_ids else {}
+    if len(users) != len(set(body.user_ids)):
+        raise HTTPException(status_code=400, detail="One of the chosen users no longer exists. Please choose again.")
+    for uid in users:
+        sources.setdefault(uid, set()).add(("user", None))
+    if body.group_ids:
+        groups = {g.id: g.name for g in db.query(UserGroupDB).filter(UserGroupDB.id.in_(set(body.group_ids))).all()}
+        if len(groups) != len(set(body.group_ids)):
+            raise HTTPException(status_code=400, detail="One of the chosen groups no longer exists. Please choose again.")
+        for gid, uid in db.query(GroupMemberDB.group_id, GroupMemberDB.user_id).filter(GroupMemberDB.group_id.in_(groups)).all():
+            sources.setdefault(uid, set()).add((f"group:{gid}", gid))
+    else:
+        groups = {}
+    if body.all_users:
+        for (uid,) in db.query(UserDB.id).all():
+            sources.setdefault(uid, set()).add(("all", None))
+    everyone = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(sources))).all()} if sources else {}
+    recipients, excluded, limited = [], [], []
+    for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
+        u = everyone[uid]
+        if _is_admin(u):
+            if ("user", None) in sources[uid]:
+                excluded.append({"id": uid, "username": u.username, "reason": "The admin sees every file."})
+            continue                                # "all users" and groups never include the admin
+        perms, state = _permissions(u), _access_state(u)
+        if "shared.view" not in perms:
+            reason = {"pending": "Waiting for approval", "disabled": "Disabled", "expired": "Rented ID expired", "suspended": "Rented ID suspended",
+                      "revoked": "Rented ID revoked"}.get(state, "No permission to see shared items")
+            excluded.append({"id": uid, "username": u.username, "reason": reason})
+            continue
+        via = sorted("chosen" if k == "user" else "all users" if k == "all" else f"group: {groups[g]}" for k, g in sources[uid])
+        recipients.append({"id": uid, "username": u.username, "via": via, "sources": sorted(sources[uid], key=lambda s: s[0])})
+        missing = []
+        if body.can_analyze and not ("annotations.save" in perms and {"ner.run", "translate.run"} & perms):
+            missing.append("cannot analyse (account policy)")
+        if body.can_download and "files.download" not in perms:
+            missing.append("cannot download (Download is off for the account)")
+        if missing:
+            limited.append({"id": uid, "username": u.username, "reason": "; ".join(missing)})
+    digest = hashlib.sha256(json.dumps([f.id, body.can_analyze, body.can_download, expires_at,
+                                        [[r["id"], r["sources"]] for r in recipients], [e["id"] for e in excluded]], default=str).encode()).hexdigest()
+    return {"recipients": recipients, "excluded": excluded, "limited": limited, "expires_at": expires_at, "fingerprint": digest}
+
+
+def _public_plan(plan: dict) -> dict:
+    return {"recipients": [{k: r[k] for k in ("id", "username", "via")} for r in plan["recipients"]],
+            "excluded": plan["excluded"], "limited": plan["limited"], "expires_at": plan["expires_at"], "fingerprint": plan["fingerprint"]}
+
+
+@app.post("/api/admin/files/{file_id}/share/preview")
+def admin_preview_share(file_id: int, body: ShareBody, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    return _public_plan(_plan_share(db, _find_file(db, file_id), body))
+
+
+@app.post("/api/admin/files/{file_id}/share", status_code=201)
+def admin_share_file(file_id: int, body: ShareBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Send the file exactly to the people the preview showed. Users who join later do not get it."""
+    f = _find_file(db, file_id)
+    plan = _plan_share(db, f, body)
+    if body.fingerprint != plan["fingerprint"]:
+        raise HTTPException(status_code=409, detail="The list of recipients changed since the preview. Please look at the new preview and send again.")
+    if not plan["recipients"]:
+        raise HTTPException(status_code=400, detail="Nobody in this choice can receive the file.")
+    now = datetime.now(timezone.utc).isoformat()
+    share = FileShareDB(file_id=file_id, can_analyze=body.can_analyze, can_download=body.can_download, expires_at=plan["expires_at"],
+                        recipient_count=len(plan["recipients"]), created_by=admin.username, created_at=now)
+    db.add(share)
+    db.flush()
+    for r in plan["recipients"]:
+        for key, gid in r["sources"]:
+            db.add(FileShareRecipientDB(share_id=share.id, user_id=r["id"], source_key=key, group_id=gid, added_at=now))
+    db.commit()
+    rights = "view" + (" + analyse" if body.can_analyze else "") + (" + download" if body.can_download else "")
+    admin_name = admin.username
+    for r in plan["recipients"]:
+        _log_activity(r["id"], r["username"], "admin.file_share", actor=admin_name, ref_id=file_id,
+                      details=f"share #{share.id}: {rights}" + (f", until {body.expires_on}" if body.expires_on else ""))
+    return {"share_id": share.id, "recipients": len(plan["recipients"]), "excluded": len(plan["excluded"])}
+
+
+@app.post("/api/admin/file-shares/{share_id}/revoke")
+def admin_revoke_share(share_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """End one share for all its recipients. Other shares of the same file stay."""
+    share = db.query(FileShareDB).filter(FileShareDB.id == share_id).first()
+    if not share:
+        raise HTTPException(status_code=404, detail="Share not found.")
+    if share.revoked_at:
+        return {"message": "This share has already ended."}
+    share.revoked_at = datetime.now(timezone.utc).isoformat()
+    people = {r[0]: r[1] for r in db.query(UserDB.id, UserDB.username).join(FileShareRecipientDB, FileShareRecipientDB.user_id == UserDB.id)
+              .filter(FileShareRecipientDB.share_id == share_id)}
+    db.commit()
+    for uid, name in people.items():
+        _log_activity(uid, name, "admin.file_unshare", actor=admin.username, ref_id=share.file_id, details=f"share #{share_id} ended")
+        _stop_jobs_without_access(uid)
+    return {"message": "Share ended.", "users": len(people)}
+
+
+@app.delete("/api/admin/files/{file_id}/recipients/{user_id}")
+def admin_remove_file_recipient(file_id: int, user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """End every share of this file for one person (direct, through groups and through "all users")."""
+    _find_file(db, file_id)
+    username = _find_user(db, user_id).username
+    share_ids = [r[0] for r in db.query(FileShareDB.id).filter(FileShareDB.file_id == file_id)]
+    removed = db.query(FileShareRecipientDB).filter(FileShareRecipientDB.share_id.in_(share_ids), FileShareRecipientDB.user_id == user_id).delete(
+        synchronize_session=False) if share_ids else 0
     db.commit()
     if not removed:
-        raise HTTPException(status_code=404, detail="This user is not in the group.")
-    _log_activity(user_id, username, "admin.group_remove", actor=admin.username, ref_id=group_id, details=name)
-    return {"removed": 1, "member_count": _member_count(db, group_id)}
+        raise HTTPException(status_code=404, detail="This user has no share of this file.")
+    _log_activity(user_id, username, "admin.file_unshare", actor=admin.username, ref_id=file_id, details="all shares of this file ended for this user")
+    _stop_jobs_without_access(user_id)
+    return {"message": f"@{username} can no longer use this file."}
 
 
 @app.patch("/api/admin/users/{user_id}")
@@ -3448,6 +3995,7 @@ def admin_delete_user(
         raise HTTPException(status_code=400, detail="Type the exact username to delete this account. Nothing was deleted.")
     ann_ids = [r[0] for r in db.query(AnnotationDB.id).filter(AnnotationDB.user_id == user_id).all()]
     db.query(GroupMemberDB).filter(GroupMemberDB.user_id == user_id).delete()
+    db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == user_id).delete()
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()

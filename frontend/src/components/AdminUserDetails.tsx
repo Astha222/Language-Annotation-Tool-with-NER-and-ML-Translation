@@ -39,6 +39,15 @@ const ACTION_LABELS: Record<string, string> = {
   'admin.group_delete': 'Group deleted',
   'admin.group_add': 'Added to a group',
   'admin.group_remove': 'Removed from a group',
+  'admin.file_upload': 'Admin stored a file',
+  'admin.file_update': 'Admin renamed a file',
+  'admin.file_delete': 'Admin deleted a file',
+  'admin.file_download': 'Admin downloaded a file',
+  'admin.file_share': 'A file was shared with the account',
+  'admin.file_unshare': 'Access to a shared file ended',
+  'shared.view': 'Opened a shared file',
+  'shared.download': 'Downloaded a shared file',
+  'shared.analyze': 'Analysed a shared file',
 };
 const actionLabel = (a: string) => ACTION_LABELS[a] || a.replace('admin.', 'Admin: ').replace(/[._]/g, ' ');
 
@@ -218,8 +227,8 @@ export default function AdminUserDetails({ userId, token, isSelf, version, onBac
           </View>
           {range === 'custom' ? (
             <View style={[ui.row, { marginTop: 10, alignItems: 'center' }]}>
-              <TextInput style={[ui.input, { width: 130 }]} value={from} onChangeText={setFrom} placeholder="From (YYYY-MM-DD)" />
-              <TextInput style={[ui.input, { width: 130 }]} value={to} onChangeText={setTo} placeholder="To (YYYY-MM-DD)" />
+              <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { width: 130 }]} value={from} onChangeText={setFrom} placeholder="From (YYYY-MM-DD)" />
+              <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { width: 130 }]} value={to} onChangeText={setTo} placeholder="To (YYYY-MM-DD)" />
               <TouchableOpacity style={[ui.btn, ui.primary]} onPress={showCustom}><Text style={[ui.btnText, ui.primaryText]}>Show</Text></TouchableOpacity>
             </View>
           ) : null}
@@ -352,7 +361,7 @@ export default function AdminUserDetails({ userId, token, isSelf, version, onBac
             <View style={ui.card}>
               <Text style={ui.heading}>{user.is_active ? 'Disable this account (keeps all data)' : 'This account is disabled'}</Text>
               <Text style={ui.small}>A disabled user cannot log in. Nothing is deleted, and you can enable the account again. Only you can see the reason.</Text>
-              <TextInput style={[ui.input, { marginTop: 8 }]} value={reason} onChangeText={setReason} maxLength={300} placeholder="Reason (optional)" />
+              <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { marginTop: 8 }]} value={reason} onChangeText={setReason} maxLength={300} placeholder="Reason (optional)" />
               <View style={[ui.row, { marginTop: 8 }]}>
                 <TouchableOpacity style={[ui.btn, ui.amber, busy && ui.off]} disabled={busy}
                   onPress={() => run(() => axios.patch(url, { is_active: false, disabled_reason: reason }, auth), user.is_active ? 'Account disabled' : 'Reason saved', 'Update failed')}>
@@ -374,7 +383,7 @@ export default function AdminUserDetails({ userId, token, isSelf, version, onBac
               <Text style={ui.small}>
                 {`This deletes the account and its ${user.annotation_count} saved annotation(s). It cannot be undone. To keep the data, disable the account instead.`}
               </Text>
-              <TextInput style={[ui.input, { marginTop: 8 }]} value={typed} onChangeText={setTyped} autoCapitalize="none" autoCorrect={false}
+              <TextInput placeholderTextColor="#a78bfa" style={[ui.input, { marginTop: 8 }]} value={typed} onChangeText={setTyped} autoCapitalize="none" autoCorrect={false}
                 placeholder="Type the exact username to delete" />
               <TouchableOpacity style={[ui.btn, ui.danger, { alignSelf: 'flex-start', marginTop: 8 }, (busy || typed !== user.username) && ui.off]}
                 disabled={busy || typed !== user.username}

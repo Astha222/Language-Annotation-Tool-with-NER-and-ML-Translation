@@ -4,7 +4,8 @@ This is the app's own access control. It has nothing to do with a cloud provider
 can be read and tested without a database; main.py checks them on every request (hiding a button in the page protects nothing).
 
 * A POLICY is a fixed set of permissions. New accounts have the policy "none" until the admin chooses another one.
-* An EXTRA is one more permission that the admin can add to a policy: upload and export are closed in every policy.
+* An EXTRA is one more permission that the admin can add to a policy: upload, export, shared items and downloads are closed in every
+  policy except that Viewer includes shared items. Each extra has its own condition (extra_allowed).
 * An unknown policy or extra (a typo, a manual database change) gives nothing.
 """
 import json
@@ -18,14 +19,14 @@ PERMISSIONS = {
     "annotations.edit": "Edit, review and delete own annotations",
     "documents.upload": "Upload documents",
     "export.use":       "Export own annotations",
+    "shared.view":      "See files shared by the admin",
+    "files.download":   "Download shared files",
 }
 
 # Named in the policies now, so that the policies do not change meaning later, but nothing uses them yet. They cannot be given as extras:
 # a permission given today must not silently open a feature that is built tomorrow.
 PLANNED = {
-    "shared.view":    "See files and annotations shared by the admin (coming later)",
     "tasks.work":     "Work on assigned tasks (coming later)",
-    "files.download": "Download shared files (coming later)",
 }
 
 NO_ACCESS = "none"
@@ -36,11 +37,12 @@ POLICIES = {
     "translate": ("Translate only", ("translate.run", "annotations.view", "annotations.save")),
     "annotator": ("Annotator", ("ner.run", "translate.run", "annotations.view", "annotations.save", "annotations.edit", "tasks.work")),
 }
-EXTRAS = ("documents.upload", "export.use")
+EXTRAS = ("documents.upload", "export.use", "shared.view", "files.download")
 
-# Accounts that existed before policies keep what they could already do, until the admin reviews them.
+# Accounts that existed before policies keep what they could already do, until the admin reviews them. Shared items and downloads did
+# not exist then, so they are not given.
 EXISTING_ACCOUNT_POLICY = "annotator"
-EXISTING_ACCOUNT_EXTRAS = EXTRAS
+EXISTING_ACCOUNT_EXTRAS = ("documents.upload", "export.use")
 
 
 def parse_extras(stored: Optional[str]) -> Tuple[str, ...]:
@@ -63,9 +65,20 @@ def label(policy: Optional[str]) -> str:
     return POLICIES.get(policy or NO_ACCESS, POLICIES[NO_ACCESS])[0]
 
 
+def extra_allowed(policy: Optional[str], extra: str, chosen: Iterable[str] = ()) -> bool:
+    """May this extra be added to this policy, together with the other chosen extras?"""
+    base = set(POLICIES.get(policy or NO_ACCESS, ("", ()))[1])
+    if not base or extra not in EXTRAS:
+        return False                                    # no access, or an unknown policy or extra
+    if extra in ("documents.upload", "export.use"):
+        return "annotations.view" in base               # only for accounts with annotations of their own
+    if extra == "shared.view":
+        return "shared.view" not in base                # Viewer has it already
+    return "shared.view" in base or "shared.view" in set(chosen)        # files.download: only together with shared items
+
+
 def accepts_extras(policy: Optional[str]) -> bool:
-    """Upload and export only make sense for an account that has annotations of its own."""
-    return "annotations.view" in POLICIES.get(policy or NO_ACCESS, ("", ()))[1]
+    return any(extra_allowed(policy, x, EXTRAS) for x in EXTRAS)
 
 
 def runs_analyses(policy: Optional[str]) -> bool:
@@ -76,8 +89,8 @@ def runs_analyses(policy: Optional[str]) -> bool:
 def permissions_for(policy: Optional[str], extras: Iterable[str] = ()) -> frozenset:
     """Everything the policy and its extras allow. An unknown policy allows nothing, with or without extras."""
     allowed = set(POLICIES.get(policy or NO_ACCESS, ("", ()))[1])
-    if accepts_extras(policy):
-        allowed.update(x for x in extras if x in EXTRAS)
+    extras = tuple(extras)
+    allowed.update(x for x in extras if extra_allowed(policy, x, extras))
     return frozenset(allowed)
 
 
@@ -94,8 +107,11 @@ def validate(policy: str, extras: Iterable[str]) -> List[str]:
     unknown = sorted(str(x) for x in chosen if x not in EXTRAS)
     if unknown:
         raise ValueError(f"These cannot be added as extra permissions: {', '.join(unknown)}.")
-    if chosen and not accepts_extras(policy):
-        raise ValueError(f"The policy '{label(policy)}' cannot have extra permissions.")
+    for x in EXTRAS:
+        if x in chosen and not extra_allowed(policy, x, chosen):
+            if x == "files.download" and accepts_extras(policy):
+                raise ValueError("Download needs 'See files shared by the admin' as well.")
+            raise ValueError(f"'{PERMISSIONS[x]}' cannot be added to the policy '{label(policy)}'.")
     return [x for x in EXTRAS if x in chosen]
 
 
@@ -104,6 +120,7 @@ def catalog() -> dict:
     names = {**PERMISSIONS, **PLANNED}
     return {
         "policies": [{"key": key, "label": text, "accepts_extras": accepts_extras(key), "needs_analysis_limit": runs_analyses(key),
+                      "allowed_extras": [x for x in EXTRAS if extra_allowed(key, x, EXTRAS)],
                       "permissions": [{"key": p, "label": names[p]} for p in allowed]} for key, (text, allowed) in POLICIES.items()],
         "extras": [{"key": x, "label": names[x]} for x in EXTRAS],
     }
