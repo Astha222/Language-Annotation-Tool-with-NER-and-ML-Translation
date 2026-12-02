@@ -5,14 +5,25 @@ import pytest
 
 
 @pytest.mark.parametrize("env, expected", [
-    ({"POSTGRES_URL": "postgresql://u:p@h:5432/db"}, "postgresql://u:p@h:5432/db"),
-    ({"DATABASE_URL": "postgresql://u:p@h:5432/railway"}, "postgresql://u:p@h:5432/railway"),          # Railway's name for it
-    ({"DATABASE_URL": "postgres://u:p@h:5432/db"}, "postgresql://u:p@h:5432/db"),                     # old scheme, refused by SQLAlchemy 2
+    ({"POSTGRES_URL": "postgresql://u:p@h:5432/db"}, "postgresql+psycopg2://u:p@h:5432/db"),        # no driver: the installed one
+    ({"DATABASE_URL": "postgresql://u:p@h:5432/railway"}, "postgresql+psycopg2://u:p@h:5432/railway"),  # Railway's name for it
+    ({"DATABASE_URL": "postgres://u:p@h:5432/db"}, "postgresql+psycopg2://u:p@h:5432/db"),           # old scheme, refused by SQLAlchemy 2
+    ({"POSTGRES_URL": "postgresql+psycopg2://u:p@h/db"}, "postgresql+psycopg2://u:p@h/db"),
+    ({"POSTGRES_URL": "postgresql+psycopg://u:p@h/db"}, "postgresql+psycopg://u:p@h/db"),             # a chosen driver is kept
     ({"POSTGRES_URL": "sqlite:///x.db", "DATABASE_URL": "postgresql://other"}, "sqlite:///x.db"),     # an explicit POSTGRES_URL wins
-    ({"POSTGRES_URL": "  ", "DATABASE_URL": ""}, "postgresql://postgres:postgres@localhost:5432/annotationtool"),
+    ({"POSTGRES_URL": "  ", "DATABASE_URL": ""}, "postgresql+psycopg2://postgres:postgres@localhost:5432/annotationtool"),
 ])
 def test_database_url(main_module, env, expected):
     assert main_module.database_url(env) == expected
+
+
+@pytest.mark.parametrize("url", ["postgresql://u:p@h:5432/db", "postgres://u:p@h:5432/db"])
+def test_a_url_without_a_driver_uses_psycopg2_whatever_sqlalchemy_would_pick(main_module, url):
+    """SQLAlchemy 2.1 picks psycopg 3 for "postgresql://"; only psycopg2 is in requirements.txt (the live server failed to start on this)."""
+    from sqlalchemy import create_engine
+    engine = create_engine(main_module.database_url({"POSTGRES_URL": url}))         # no connection is made
+    assert engine.dialect.driver == "psycopg2"
+    engine.dispose()
 
 
 def _cors(main_module):

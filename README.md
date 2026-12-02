@@ -169,7 +169,7 @@ the backend. That is all most setups need. Only if Vercel preview deployments (e
 allow a pattern tied to the team name, e.g. `^https://annotation-tool-[a-z0-9-]+-annotation-tool1\.vercel\.app$`. No pattern on `vercel.app` is airtight, because anyone can name a
 Vercel project so that its address matches; the risk is limited because logins use a Bearer token, not cookies. Never use `.*`.
 
-Other hosts work too: the backend reads `POSTGRES_URL` or `DATABASE_URL` (the name Railway, Render and Heroku use; `postgres://` is converted), and must
+Other hosts work too: the backend reads `POSTGRES_URL` or `DATABASE_URL` (the name Railway, Render and Heroku use; `postgres://` is converted, and a URL without a driver uses psycopg2), and must
 listen on `0.0.0.0`. Free plans of Render, Koyeb and Railway (about 0.5 GB of memory when checked on 2026-11-26) are too small for the models, and
 Hugging Face Docker Spaces need a paid plan.
 
