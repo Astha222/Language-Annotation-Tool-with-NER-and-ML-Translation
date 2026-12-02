@@ -30,8 +30,8 @@ psutil>=5.9                   # physical CPU core count, used to fix PyTorch's t
 langdetect>=1.0.9
 
 # --- offline translation (Hindi: IndicTrans2; other languages: Marian)
-sentencepiece>=0.2
-protobuf>=4.25,<6             # the multilingual NER model (XLM-R) builds its tokenizer from SentencePiece; without protobuf it does not load
+sentencepiece>=0.2,<0.2.3       # 0.2.3 ships protobuf code made with protobuf 7.36 and refuses older protobuf; 0.2.2 + protobuf 5.29 is the tested pair
+protobuf>=4.25,<6               # the multilingual NER model (XLM-R) builds its tokenizer from SentencePiece; without protobuf it does not load
 sacremoses>=0.1
 einops>=0.7
 regex
