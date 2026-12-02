@@ -1,0 +1,14 @@
+# Update the backend from GitHub main when its CI passed (deploy/oracle/autodeploy.sh). Started by autodeploy.timer.
+# Install: see README.md, "Automatic updates". Change User and the paths if your user is not "ubuntu" or the clone is elsewhere.
+[Unit]
+Description=Annotation tool: update the backend from GitHub main (only commits whose CI passed)
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+Environment=HOME=/home/ubuntu
+ExecStart=/bin/bash /home/ubuntu/annotation-tool/deploy/oracle/autodeploy.sh
+# a build with new Python packages takes a few minutes; the health check waits up to 10 minutes
+TimeoutStartSec=45min

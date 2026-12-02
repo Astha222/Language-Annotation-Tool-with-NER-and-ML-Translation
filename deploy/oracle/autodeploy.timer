@@ -1,0 +1,11 @@
+# Look at GitHub main every 5 minutes (deploy/oracle/autodeploy.service). Install: see README.md, "Automatic updates".
+[Unit]
+Description=Annotation tool: check GitHub main for a new backend every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target
