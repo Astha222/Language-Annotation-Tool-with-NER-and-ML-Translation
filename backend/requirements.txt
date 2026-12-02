@@ -31,6 +31,7 @@ langdetect>=1.0.9
 
 # --- offline translation (Hindi: IndicTrans2; other languages: Marian)
 sentencepiece>=0.2
+protobuf>=4.25,<6             # the multilingual NER model (XLM-R) builds its tokenizer from SentencePiece; without protobuf it does not load
 sacremoses>=0.1
 einops>=0.7
 regex

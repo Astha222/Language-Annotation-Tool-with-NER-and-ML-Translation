@@ -1,7 +1,17 @@
 """Settings needed on hosting platforms (Railway / Vercel): the database URL they hand out, and CORS for the frontend's address."""
 import re
+from pathlib import Path
 
 import pytest
+
+
+def test_the_server_image_installs_what_the_multilingual_model_needs():
+    """The Docker image installs only requirements.txt. XLM-R models (multi-davlan-hrl, the default for languages without their own model) build
+    their tokenizer from SentencePiece, which needs protobuf; a laptop with protobuf installed for other reasons hides the gap (live server, 2 Dec)."""
+    names = {re.split(r"[<>=\[ ;#]", line.strip(), maxsplit=1)[0].lower()
+             for line in (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")}
+    assert {"protobuf", "sentencepiece", "psycopg2-binary"} <= names
 
 
 @pytest.mark.parametrize("env, expected", [
