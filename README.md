@@ -94,10 +94,11 @@ Every account has only the access the administrator gives it (least privilege). 
 * **Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` first** (see above). A new account can do nothing until the admin approves it
   (Admin Panel > Users & IDs > *Waiting for approval* > *Approve...*), so without an admin nobody can use a new installation.
 * **Policies:** *Viewer* (can only see files the admin shares), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
-  reviewing and deleting own annotations). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
+  reviewing and deleting own annotations, and tasks). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
   *See files shared by the admin* is also an extra for every policy except Viewer, which already has it, and *Download shared files* needs it. Both are off by default.
+  *Work on tasks* is an extra for NER only and Translate only (off by default); Annotator has it and Viewer cannot have it.
   The rules are in [`backend/access_policy.py`](backend/access_policy.py).
-* **Upgrading:** accounts that already exist keep what they could do (Annotator with upload and export, but no shared files). Review them in the admin panel. An ID that was
+* **Upgrading:** accounts that already exist keep what they could do (Annotator with upload and export, but no shared files; Annotator includes tasks, which reach a user only when the admin gives them). Review them in the admin panel. An ID that was
   revoked by an older version is stored as a normal account, so it keeps access too: check the rental log and set those accounts to *No access*. Back up the database first.
 * **Rented IDs** also have an end date, and an analysis limit if their policy allows NER or translation. Each successful NER or translation counts as one analysis, saved or not
   (a document with both counts as two), and its characters count the same way. Usage is taken before the work starts, so requests sent at the same time
@@ -111,7 +112,7 @@ Every account has only the access the administrator gives it (least privilege). 
 * **User details** (Admin Panel > click a username): status, last login, groups, usage and activity for chosen dates (whole days in Indian time), and saved work.
 * **Account control:** *Force logout* ends all logins of an account (the user can log in again). *Disable* stops logins, keeps all data, and can have a reason that only
   the admin sees. *Delete* removes the account and its saved work for ever, and the server asks for the exact username (`confirm_username`).
-* **Groups** (Admin Panel > Groups) are lists of users for sending files to them. A user can be in several groups. **A group gives no permission**,
+* **Groups** (Admin Panel > Groups) are lists of users for sending files and tasks to them. A user can be in several groups. **A group gives no permission**,
   users cannot see groups, the admin cannot be a member, and deleting a group keeps its members and their data.
 * **Shared files** (Admin Panel > Files): the admin stores a file (the same types as documents, at most 50 MB) with a title, and sends it to chosen users, groups or all users.
   Sending gives no permission: a user gets the file only if their account may see shared files, and the preview lists who will and will not get it, with the reason.
@@ -121,6 +122,14 @@ Every account has only the access the administrator gives it (least privilege). 
   Leaving a group, or deleting it, ends what came through that group; direct sendings stay. **What a user analysed is saved in their History with the text, and stays
   there when access ends.** Files with no readable text (for example scanned PDFs) can only be downloaded. Downloads are always saved as files, never opened in the browser.
   Users see only their own files, never the other recipients; the activity log records views, downloads and analyses, without file names.
+* **Tasks** (Admin Panel > Tasks): the admin makes a task (a title, instructions, *find entities*, *translate* or both, and a text of at most 100,000
+  characters, pasted or copied from a library file) with an optional last day, and gives it to chosen users, groups or all users, with the same preview as files.
+  Each user gets their own copy, under *My Tasks*. A task gives no permission: the account needs *Work on tasks* and the features the task uses.
+  The user runs the analysis (a rented ID counts it as usage, and the result is also saved in their History), removes or adds entities, corrects the
+  translation, saves and submits. Two windows cannot overwrite each other's work. Work submitted after the last day is marked late, but accepted.
+  The admin opens the work (logged first, like the full text of saved work), then approves it, which is final, or sends it back with a comment.
+  Leaving a group does not take a task away; the admin can remove a user from a task, cancel the task (users no longer see it) or delete it.
+  *Download status (CSV)* lists each user's progress, without the text. The admin has no *My Tasks* and no *Shared with me*: the Admin Panel shows everything.
 * **Export** is a feature that can be switched off, not copy protection: people can still copy what they are allowed to see.
 
 ## Changing or adding an NER model

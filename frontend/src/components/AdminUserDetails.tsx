@@ -48,6 +48,20 @@ const ACTION_LABELS: Record<string, string> = {
   'shared.view': 'Opened a shared file',
   'shared.download': 'Downloaded a shared file',
   'shared.analyze': 'Analysed a shared file',
+  'admin.task_create': 'Admin made a task',
+  'admin.task_update': 'Admin changed a task',
+  'admin.task_cancel': 'A task was cancelled',
+  'admin.task_delete': 'Admin deleted a task',
+  'admin.task_assign': 'Got a task',
+  'admin.task_unassign': 'A task was taken away',
+  'admin.task_open': 'Admin opened the task work',
+  'admin.task_approve': 'Task work approved',
+  'admin.task_return': 'Task work sent back',
+  'admin.task_export': 'Admin downloaded a task status',
+  'task.view': 'Opened a task',
+  'task.run': 'Ran a task analysis',
+  'task.save': 'Saved task work',
+  'task.submit': 'Submitted task work',
 };
 const actionLabel = (a: string) => ACTION_LABELS[a] || a.replace('admin.', 'Admin: ').replace(/[._]/g, ' ');
 

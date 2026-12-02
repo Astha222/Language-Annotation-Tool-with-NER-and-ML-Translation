@@ -4,8 +4,8 @@ This is the app's own access control. It has nothing to do with a cloud provider
 can be read and tested without a database; main.py checks them on every request (hiding a button in the page protects nothing).
 
 * A POLICY is a fixed set of permissions. New accounts have the policy "none" until the admin chooses another one.
-* An EXTRA is one more permission that the admin can add to a policy: upload, export, shared items and downloads are closed in every
-  policy except that Viewer includes shared items. Each extra has its own condition (extra_allowed).
+* An EXTRA is one more permission that the admin can add to a policy: upload, export, shared items, downloads and tasks are closed in
+  every policy except that Viewer includes shared items and Annotator includes tasks. Each extra has its own condition (extra_allowed).
 * An unknown policy or extra (a typo, a manual database change) gives nothing.
 """
 import json
@@ -21,13 +21,12 @@ PERMISSIONS = {
     "export.use":       "Export own annotations",
     "shared.view":      "See files shared by the admin",
     "files.download":   "Download shared files",
+    "tasks.work":       "Work on tasks the admin assigns",
 }
 
-# Named in the policies now, so that the policies do not change meaning later, but nothing uses them yet. They cannot be given as extras:
-# a permission given today must not silently open a feature that is built tomorrow.
-PLANNED = {
-    "tasks.work":     "Work on assigned tasks (coming later)",
-}
+# Permissions named in a policy before their feature exists. They cannot be given as extras: a permission given today must not silently
+# open a feature that is built tomorrow. Empty now (tasks.work was the last one).
+PLANNED: dict = {}
 
 NO_ACCESS = "none"
 POLICIES = {
@@ -37,10 +36,10 @@ POLICIES = {
     "translate": ("Translate only", ("translate.run", "annotations.view", "annotations.save")),
     "annotator": ("Annotator", ("ner.run", "translate.run", "annotations.view", "annotations.save", "annotations.edit", "tasks.work")),
 }
-EXTRAS = ("documents.upload", "export.use", "shared.view", "files.download")
+EXTRAS = ("documents.upload", "export.use", "shared.view", "files.download", "tasks.work")
 
 # Accounts that existed before policies keep what they could already do, until the admin reviews them. Shared items and downloads did
-# not exist then, so they are not given.
+# not exist then, so they are not given. (Annotator includes tasks; a task reaches a user only when the admin assigns it.)
 EXISTING_ACCOUNT_POLICY = "annotator"
 EXISTING_ACCOUNT_EXTRAS = ("documents.upload", "export.use")
 
@@ -74,6 +73,8 @@ def extra_allowed(policy: Optional[str], extra: str, chosen: Iterable[str] = ())
         return "annotations.view" in base               # only for accounts with annotations of their own
     if extra == "shared.view":
         return "shared.view" not in base                # Viewer has it already
+    if extra == "tasks.work":                           # for accounts that analyse and save, and do not have it already (Annotator)
+        return "tasks.work" not in base and "annotations.save" in base and bool({"ner.run", "translate.run"} & base)
     return "shared.view" in base or "shared.view" in set(chosen)        # files.download: only together with shared items
 
 

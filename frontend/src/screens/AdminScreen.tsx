@@ -10,8 +10,9 @@ import AccessPicker, { AccessCatalog } from '../components/AccessPicker';
 import AdminUserDetails from '../components/AdminUserDetails';
 import AdminGroups from '../components/AdminGroups';
 import AdminFiles from '../components/AdminFiles';
+import AdminTasks from '../components/AdminTasks';
 
-type AdminTab = 'users' | 'groups' | 'files' | 'requests' | 'logs' | 'annotations';
+type AdminTab = 'users' | 'groups' | 'files' | 'tasks' | 'requests' | 'logs' | 'annotations';
 
 interface OverviewStats {
   total_users: number;
@@ -503,6 +504,9 @@ export default function AdminScreen() {
           <TouchableOpacity style={[styles.tabBtn, tab === 'files' && styles.tabBtnActive]} onPress={() => setTab('files')}>
             <Text style={[styles.tabBtnText, tab === 'files' && styles.tabBtnTextActive]}>Files</Text>
           </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'tasks' && styles.tabBtnActive]} onPress={() => setTab('tasks')}>
+            <Text style={[styles.tabBtnText, tab === 'tasks' && styles.tabBtnTextActive]}>Tasks</Text>
+          </TouchableOpacity>
           <TouchableOpacity style={[styles.tabBtn, tab === 'requests' && styles.tabBtnActive]} onPress={() => setTab('requests')}>
             <Text style={[styles.tabBtnText, tab === 'requests' && styles.tabBtnTextActive]}>
               Rent Requests {overview?.pending_rent_requests ? `(${overview.pending_rent_requests})` : ''}
@@ -522,6 +526,7 @@ export default function AdminScreen() {
         {/* GROUPS */}
         {tab === 'groups' ? <AdminGroups key={version} token={token} showToast={showToast} /> : null}
         {tab === 'files' ? <AdminFiles key={version} token={token} showToast={showToast} /> : null}
+        {tab === 'tasks' ? <AdminTasks key={version} token={token} showToast={showToast} /> : null}
 
         {/* ONE USER'S DETAILS */}
         {tab === 'users' && detailsId !== null ? (

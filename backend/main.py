@@ -11,6 +11,7 @@ from pymongo.errors import PyMongoError
 from dotenv import load_dotenv
 from typing import List, Optional
 from datetime import date, datetime, time as day_time, timedelta, timezone
+import csv, io
 import os, re, json, hashlib, hmac, logging, unicodedata, secrets, shutil, threading, time, uuid, tempfile, asyncio, requests as http_requests
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -239,6 +240,47 @@ class FileShareRecipientDB(Base):
     group_id   = Column(Integer, nullable=True, index=True)
     added_at   = Column(String(50), nullable=False)
 
+class TaskDB(Base):
+    """Work the admin gives users: find the entities in a text and/or translate it. The text is a copy (pasted, or read from a library file
+    when the task was made), so later changes to the library do not change a task."""
+    __tablename__ = "tasks"
+    id             = Column(Integer, primary_key=True, index=True)
+    title          = Column(String(120), nullable=False)
+    instructions   = Column(Text, nullable=True)
+    kind           = Column(String(16), nullable=False)                 # ner | translate | both
+    source_lang    = Column(String(16), nullable=False, default="auto")
+    target_lang    = Column(String(16), nullable=True)
+    text           = Column(Text, nullable=False)
+    chars          = Column(Integer, nullable=False, default=0)
+    shared_file_id = Column(Integer, nullable=True)                     # the library file the text came from, if any
+    due_on         = Column(String(10), nullable=True)                  # the last day as the admin chose it (Indian time)
+    due_at         = Column(String(50), nullable=True)                  # UTC end of that day; work submitted later is marked late
+    created_by     = Column(String(100), nullable=False)
+    created_at     = Column(String(50), nullable=False)
+    cancelled_at   = Column(String(50), nullable=True)
+
+class TaskAssignmentDB(Base):
+    """One user's copy of a task and their work on it. Leaving a group does not remove it (the work may have started); the admin can."""
+    __tablename__ = "task_assignments"
+    __table_args__ = (UniqueConstraint("task_id", "user_id"),)
+    id                = Column(Integer, primary_key=True, index=True)
+    task_id           = Column(Integer, ForeignKey("tasks.id"), nullable=False, index=True)
+    user_id           = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    via               = Column(String(200), nullable=True)              # how it was given: chosen, a group, all users
+    status            = Column(String(16), nullable=False, default="assigned")   # assigned | in_progress | submitted | returned | approved
+    job_id            = Column(String(32), nullable=True)               # the last analysis
+    annotation_id     = Column(Integer, nullable=True)                  # the copy that analysis saved in the user's History
+    draft_translation = Column(Text, nullable=True)
+    draft_entities    = Column(Text, nullable=True)                     # JSON list; empty = not analysed yet
+    draft_version     = Column(Integer, nullable=False, default=0)      # increased by every change, so two windows cannot overwrite each other
+    late              = Column(Boolean, nullable=False, default=False)
+    review_comment    = Column(String(1000), nullable=True)
+    assigned_at       = Column(String(50), nullable=False)
+    started_at        = Column(String(50), nullable=True)
+    saved_at          = Column(String(50), nullable=True)
+    submitted_at      = Column(String(50), nullable=True)
+    reviewed_at       = Column(String(50), nullable=True)
+
 class AnnotationDB(Base):
     __tablename__ = "annotations"
     id              = Column(Integer, primary_key=True, index=True)
@@ -274,6 +316,7 @@ class JobDB(Base):
     charged_analyses = Column(Integer, default=0)         # rental usage taken when the job started (what did not succeed is given back)
     charged_chars    = Column(Integer, default=0)
     shared_file_id   = Column(Integer, nullable=True)         # set when the job analyses a file the admin shared
+    task_assignment_id = Column(Integer, nullable=True)       # set when the job is a user's work on a task
     created     = Column(Float)
     updated     = Column(Float)
 
@@ -292,6 +335,7 @@ _JOB_COLUMN_MIGRATIONS = [
     ("charged_analyses", "INTEGER DEFAULT 0"),
     ("charged_chars",    "INTEGER DEFAULT 0"),
     ("shared_file_id",   "INTEGER"),
+    ("task_assignment_id", "INTEGER"),
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
@@ -428,6 +472,7 @@ def seed_admin_from_env():
         db.flush()                                  # a new account gets its id here
         db.query(GroupMemberDB).filter(GroupMemberDB.user_id == admin.id).delete(synchronize_session=False)     # groups are for users only
         db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == admin.id).delete(synchronize_session=False)   # the admin sees every file
+        db.query(TaskAssignmentDB).filter(TaskAssignmentDB.user_id == admin.id).delete(synchronize_session=False)   # the admin has no tasks
         for other in db.query(UserDB).filter(UserDB.role == "admin", UserDB.id != admin.id).all():
             other.role = "user"
             logger.warning(f"'{other.username}' is no longer an admin: the only admin is ADMIN_USERNAME ('{admin.username}').")
@@ -2239,9 +2284,10 @@ ACTIVE_JOB_STATES = ("queued", "running")
 MAX_JOB_ATTEMPTS = 2                # a job interrupted by a restart is restarted once automatically; after that the user restarts it
 JOB_SAVE_INTERVAL = 2.0             # seconds between progress writes (status changes are always written at once)
 _JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "mode", "status", "stage", "progress", "error",
-               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars", "shared_file_id")
+               "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars", "shared_file_id",
+               "task_assignment_id")
 
-def _job_access_problem(user_id: int, mode: str, shared_file_id: Optional[int] = None) -> Optional[str]:
+def _job_access_problem(user_id: int, mode: str, shared_file_id: Optional[int] = None, task_assignment_id: Optional[int] = None) -> Optional[str]:
     """Why this user may not run a document job now, or None. A job runs in the background, long after the request was checked."""
     db = SessionLocal()
     try:
@@ -2252,7 +2298,13 @@ def _job_access_problem(user_id: int, mode: str, shared_file_id: Optional[int] =
             access = _shared_access(db, user, shared_file_id)
             if not access or not access["analyze"]:
                 return "You can no longer analyse this shared file."
-        needed = ["shared.view" if shared_file_id is not None else "documents.upload", "annotations.save"]
+        if task_assignment_id is not None:
+            a = db.get(TaskAssignmentDB, task_assignment_id)
+            t = db.get(TaskDB, a.task_id) if a else None
+            if a is None or a.user_id != user_id or t is None or t.cancelled_at or a.status not in TASK_WORKABLE:
+                return "This task can no longer be worked on."
+        needed = ["tasks.work" if task_assignment_id is not None else "shared.view" if shared_file_id is not None else "documents.upload",
+                  "annotations.save"]
         needed += ["ner.run"] if mode in ("ner", "both") else []
         needed += ["translate.run"] if mode in ("translate", "both") else []
         try:
@@ -2268,7 +2320,7 @@ def _stop_jobs_without_access(user_id: int):
     with JOBS_LOCK:
         live = [j for j in JOBS.values() if j["user_id"] == user_id and j["status"] in ACTIVE_JOB_STATES]
     for job in live:
-        if _job_access_problem(user_id, job.get("mode") or "both", job.get("shared_file_id")):
+        if _job_access_problem(user_id, job.get("mode") or "both", job.get("shared_file_id"), job.get("task_assignment_id")):
             with JOBS_LOCK:
                 job["cancel"] = True
 
@@ -2314,7 +2366,8 @@ def _job_from_row(row: JobDB) -> dict:
             "target_lang": row.target_lang, "mode": row.mode or "both", "status": row.status, "stage": row.stage, "progress": row.progress or 0.0,
             "error": row.error, "warnings": json.loads(row.warnings or "[]"), "result": json.loads(row.result) if row.result else None,
             "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False,
-            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0, "shared_file_id": row.shared_file_id}
+            "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0, "shared_file_id": row.shared_file_id,
+            "task_assignment_id": row.task_assignment_id}
 
 def recover_jobs() -> dict:
     """At startup: jobs that were queued or running when the server stopped are restarted once from their saved document;
@@ -2580,7 +2633,8 @@ def _run_document_job(job_id: str):
 
     pool = None
     try:
-        problem = _job_access_problem(job["user_id"], mode, job.get("shared_file_id"))   # e.g. revoked while the job waited or the server restarted
+        # e.g. revoked while the job waited or the server restarted
+        problem = _job_access_problem(job["user_id"], mode, job.get("shared_file_id"), job.get("task_assignment_id"))
         if problem:
             raise RuntimeError(problem)
         update(status="running", stage="Reading document", progress=0.01)
@@ -2669,6 +2723,8 @@ def _run_document_job(job_id: str):
             annotation_id = row.id
         finally:
             db.close()
+        if job.get("task_assignment_id") and not _task_job_finished(job, annotation_id, translated, stored if run_ner_flag else None):
+            warnings.append("The result is in your History, but it could not be put into the task (it was submitted or removed meanwhile).")
 
         summary = _summarize_entities(entities) if entities else []
         translation_ok = attempted > failed
@@ -2734,7 +2790,8 @@ def analyze_document(doc_id: str, req: DocumentAnalyzeRequest, db: Session = Dep
     meta, _ = _load_doc(doc_id, current_user.id)
     return _start_document_job(current_user, doc_id, meta, req)
 
-def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: DocumentAnalyzeRequest, shared_file_id: Optional[int] = None) -> dict:
+def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: DocumentAnalyzeRequest, shared_file_id: Optional[int] = None,
+                         task_assignment_id: Optional[int] = None) -> dict:
     mode = (req.mode or "both").lower().strip()
     if mode not in ("ner", "translate", "both"):
         raise HTTPException(status_code=400, detail="Invalid mode. Supported modes: 'ner', 'translate', 'both'.")
@@ -2753,7 +2810,7 @@ def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: Docu
             "source_lang": req.source_lang, "target_lang": target_lang or "fr", "mode": mode,
             "status": "queued", "stage": "Queued", "progress": 0.0, "cancel": False,
             "error": None, "warnings": [], "result": None, "created": time.time(), "attempts": 1,
-            "charged_analyses": 0, "charged_chars": 0, "shared_file_id": shared_file_id,
+            "charged_analyses": 0, "charged_chars": 0, "shared_file_id": shared_file_id, "task_assignment_id": task_assignment_id,
         }
     try:
         if _reserve_usage(current_user, parts, parts * doc_chars):
@@ -3796,41 +3853,51 @@ def admin_download_file(file_id: int, db: Session = Depends(get_db), admin: User
     return response
 
 
-def _plan_share(db: Session, f: SharedFileDB, body: ShareBody) -> dict:
-    """Who would get this share, who cannot, and who could only view. The same answer for the same data, so a send can check that
-    nothing changed since the preview."""
-    if not (body.user_ids or body.group_ids or body.all_users):
+def _last_day_utc(value: Optional[str], what: str) -> Optional[str]:
+    """A last day chosen in Indian time (e.g. 2026-12-31), as the UTC moment it ends. Empty = no last day."""
+    if not (value or "").strip():
+        return None
+    try:
+        last = date.fromisoformat(value.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Use a date like 2026-12-31 for {what}.")
+    today = datetime.now(IST).date()
+    if not today <= last <= today + timedelta(days=MAX_SHARE_DAYS):
+        raise HTTPException(status_code=400, detail=f"The last day must be between today and {MAX_SHARE_DAYS} days from now.")
+    return datetime.combine(last + timedelta(days=1), day_time.min, IST).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _collect_recipients(db: Session, user_ids: List[int], group_ids: List[int], all_users: bool) -> tuple:
+    """(sources, groups, accounts) for a choice of users, groups and/or all users: why each account is in it, the group names, the accounts."""
+    if not (user_ids or group_ids or all_users):
         raise HTTPException(status_code=400, detail="Choose at least one user, a group or all users.")
-    if len(set(body.user_ids)) > 1000 or len(set(body.group_ids)) > 200:
+    if len(set(user_ids)) > 1000 or len(set(group_ids)) > 200:
         raise HTTPException(status_code=400, detail="Too many users or groups at once.")
-    expires_at = None
-    if body.expires_on:
-        try:
-            last = date.fromisoformat(body.expires_on)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Use a date like 2026-12-31 for the last day of access.")
-        today = datetime.now(IST).date()
-        if not today <= last <= today + timedelta(days=MAX_SHARE_DAYS):
-            raise HTTPException(status_code=400, detail=f"The last day must be between today and {MAX_SHARE_DAYS} days from now.")
-        expires_at = datetime.combine(last + timedelta(days=1), day_time.min, IST).astimezone(timezone.utc).isoformat(timespec="microseconds")
     sources: dict = {}
-    users = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(body.user_ids))).all()} if body.user_ids else {}
-    if len(users) != len(set(body.user_ids)):
+    users = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(user_ids))).all()} if user_ids else {}
+    if len(users) != len(set(user_ids)):
         raise HTTPException(status_code=400, detail="One of the chosen users no longer exists. Please choose again.")
     for uid in users:
         sources.setdefault(uid, set()).add(("user", None))
-    if body.group_ids:
-        groups = {g.id: g.name for g in db.query(UserGroupDB).filter(UserGroupDB.id.in_(set(body.group_ids))).all()}
-        if len(groups) != len(set(body.group_ids)):
+    groups = {}
+    if group_ids:
+        groups = {g.id: g.name for g in db.query(UserGroupDB).filter(UserGroupDB.id.in_(set(group_ids))).all()}
+        if len(groups) != len(set(group_ids)):
             raise HTTPException(status_code=400, detail="One of the chosen groups no longer exists. Please choose again.")
         for gid, uid in db.query(GroupMemberDB.group_id, GroupMemberDB.user_id).filter(GroupMemberDB.group_id.in_(groups)).all():
             sources.setdefault(uid, set()).add((f"group:{gid}", gid))
-    else:
-        groups = {}
-    if body.all_users:
+    if all_users:
         for (uid,) in db.query(UserDB.id).all():
             sources.setdefault(uid, set()).add(("all", None))
     everyone = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_(set(sources))).all()} if sources else {}
+    return sources, groups, everyone
+
+
+def _plan_share(db: Session, f: SharedFileDB, body: ShareBody) -> dict:
+    """Who would get this share, who cannot, and who could only view. The same answer for the same data, so a send can check that
+    nothing changed since the preview."""
+    sources, groups, everyone = _collect_recipients(db, body.user_ids, body.group_ids, body.all_users)
+    expires_at = _last_day_utc(body.expires_on, "the last day of access")
     recipients, excluded, limited = [], [], []
     for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
         u = everyone[uid]
@@ -3928,6 +3995,559 @@ def admin_remove_file_recipient(file_id: int, user_id: int, db: Session = Depend
     return {"message": f"@{username} can no longer use this file."}
 
 
+# =======================================================
+# TASKS: the admin gives users work on a text (entities and/or a translation), checks it, and approves it or sends it back
+# =======================================================
+TASK_MAX_CHARS = 100_000            # a person checks a task by hand; a longer text is split into several tasks
+TASK_MAX_ENTITIES = 20_000
+TASK_KINDS = ("ner", "translate", "both")
+TASK_STATES = ("assigned", "in_progress", "submitted", "returned", "approved")
+TASK_WORKABLE = ("assigned", "in_progress", "returned")
+_TASK_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,19}$")
+_STATE_REASONS = {"pending": "Waiting for approval", "disabled": "Disabled", "expired": "Rented ID expired", "suspended": "Rented ID suspended",
+                  "revoked": "Rented ID revoked"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _task_needs(kind: str) -> set:
+    """What an account needs to work on a task of this kind. A task gives no permission of its own."""
+    need = {"tasks.work", "annotations.save"}
+    if kind in ("ner", "both"):
+        need.add("ner.run")
+    if kind in ("translate", "both"):
+        need.add("translate.run")
+    return need
+
+
+class TaskCreate(BaseModel):
+    title:          str
+    instructions:   str = ""
+    kind:           str = "ner"
+    source_lang:    str = "auto"
+    target_lang:    Optional[str] = None
+    text:           Optional[str] = None
+    shared_file_id: Optional[int] = None
+    due_on:         Optional[str] = None
+
+
+class TaskUpdate(BaseModel):
+    title:        Optional[str] = None
+    instructions: Optional[str] = None
+    due_on:       Optional[str] = None            # "" removes the last day
+
+
+class TaskAssignBody(BaseModel):
+    user_ids:    List[int] = []
+    group_ids:   List[int] = []
+    all_users:   bool = False
+    fingerprint: Optional[str] = None
+
+
+class TaskDraft(BaseModel):
+    version:     int
+    translation: Optional[str] = None
+    entities:    Optional[List[dict]] = None
+
+
+class TaskSubmit(BaseModel):
+    version: int
+
+
+class TaskReview(BaseModel):
+    comment: str = ""
+
+
+def _task_out(t: TaskDB) -> dict:
+    return {"id": t.id, "title": t.title, "instructions": t.instructions, "kind": t.kind, "source_lang": t.source_lang, "target_lang": t.target_lang,
+            "chars": t.chars, "shared_file_id": t.shared_file_id, "due_on": t.due_on, "due_at": t.due_at, "created_at": t.created_at,
+            "cancelled_at": t.cancelled_at}
+
+
+def _task_job(assignment_id: int) -> Optional[dict]:
+    """The analysis running for this task now, if any."""
+    with JOBS_LOCK:
+        for j in JOBS.values():
+            if j.get("task_assignment_id") == assignment_id and j["status"] in ACTIVE_JOB_STATES:
+                return {k: j.get(k) for k in ("id", "status", "stage", "progress")}
+    return None
+
+
+def _assignment_out(a: TaskAssignmentDB, t: TaskDB, work: bool = False, task: bool = True) -> dict:
+    entities = json.loads(a.draft_entities) if a.draft_entities else None
+    out = {"id": a.id, "status": a.status, "late": bool(a.late), "via": a.via,
+           "overdue": bool(t.due_at and a.status in TASK_WORKABLE and _utc_now() > t.due_at),
+           "assigned_at": a.assigned_at, "started_at": a.started_at, "saved_at": a.saved_at, "submitted_at": a.submitted_at,
+           "reviewed_at": a.reviewed_at, "review_comment": a.review_comment, "annotation_id": a.annotation_id, "version": a.draft_version or 0,
+           "entity_count": len(entities) if entities is not None else None, "translation_chars": len(a.draft_translation or ""),
+           "job": _task_job(a.id)}
+    if task:
+        out["task"] = _task_out(t)
+    if work:
+        out["entities"] = entities
+        out["translation"] = a.draft_translation
+    return out
+
+
+def _clean_task_entities(text: str, items: list) -> list:
+    """Check entities sent by the user against the task text. One without a place is put at the first occurrence of its word that is not
+    taken yet."""
+    if len(items) > TASK_MAX_ENTITIES:
+        raise HTTPException(status_code=413, detail=f"A task can have at most {TASK_MAX_ENTITIES:,} entities.")
+    out, taken = [], set()
+    placed = lambda e: type(e.get("start")) is int and type(e.get("end")) is int     # noqa: E731
+    for e in sorted(items, key=lambda e: not placed(e)):     # entities with a place first, so a new one does not take their place
+        word, label = e.get("word"), e.get("entity_group")
+        if not isinstance(word, str) or not word.strip() or len(word) > 200:
+            raise HTTPException(status_code=400, detail="Each entity needs a word of 1-200 characters.")
+        if not isinstance(label, str) or not _TASK_LABEL_RE.match(label):
+            raise HTTPException(status_code=400, detail="A label has 1-20 letters, digits, _ or - and starts with a letter (for example PER).")
+        if placed(e):
+            start, end = e["start"], e["end"]
+            if not 0 <= start < end <= len(text) or text[start:end] != word:
+                raise HTTPException(status_code=400, detail=f"'{word[:40]}' is not at the given place in the task text.")
+        else:
+            start = text.find(word)
+            while start != -1 and (start, start + len(word)) in taken:
+                start = text.find(word, start + 1)
+            if start == -1:
+                raise HTTPException(status_code=400, detail=f"'{word[:40]}' is not in the task text, or every place of it is already marked.")
+            end = start + len(word)
+        item = {"word": word, "entity_group": label, "start": start, "end": end}
+        score = e.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            item["score"] = round(float(score), 4)
+        else:
+            item["manual"] = True
+        taken.add((start, end))
+        out.append(item)
+    return sorted(out, key=lambda x: (x["start"], x["end"]))
+
+
+def _task_job_finished(job: dict, annotation_id: int, translated: Optional[str], entities: Optional[list]) -> bool:
+    """A task's analysis finished: its result becomes the user's draft, unless the work was submitted or removed meanwhile."""
+    db = SessionLocal()
+    try:
+        a = db.get(TaskAssignmentDB, job["task_assignment_id"])
+        if a is None or a.user_id != job["user_id"] or a.status not in TASK_WORKABLE:
+            return False
+        if translated is not None:
+            a.draft_translation = translated
+        if entities is not None:
+            a.draft_entities = json.dumps([{k: e[k] for k in ("word", "entity_group", "start", "end", "score") if k in e}
+                                           for e in entities[:TASK_MAX_ENTITIES]], ensure_ascii=False)
+        a.job_id, a.annotation_id = job["id"], annotation_id
+        a.draft_version = (a.draft_version or 0) + 1
+        a.saved_at = _utc_now()
+        a.started_at = a.started_at or a.saved_at
+        if a.status == "assigned":
+            a.status = "in_progress"
+        db.commit()
+        return True
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not put a task result into the task ({type(e).__name__})")
+        return False
+    finally:
+        db.close()
+
+
+# ── what users see ──────────────────────────────────────────────────────────
+def _my_assignment(db: Session, user: UserDB, assignment_id: int) -> tuple:
+    """(assignment, task) if it is this user's and the task is not cancelled. The account must still allow the work."""
+    a = db.get(TaskAssignmentDB, assignment_id)
+    t = db.get(TaskDB, a.task_id) if a else None
+    if a is None or a.user_id != user.id or t is None or t.cancelled_at:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    _check_permissions(user, *_task_needs(t.kind))
+    return a, t
+
+
+@app.get("/api/tasks")
+def list_my_tasks(db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    """The user's tasks: work sent back first, then open work, then submitted and approved work."""
+    rows = (db.query(TaskAssignmentDB, TaskDB).join(TaskDB, TaskDB.id == TaskAssignmentDB.task_id)
+            .filter(TaskAssignmentDB.user_id == current_user.id, TaskDB.cancelled_at.is_(None)).order_by(TaskAssignmentDB.id.desc()).all())
+    order = {"returned": 0, "assigned": 1, "in_progress": 1, "submitted": 2, "approved": 3}
+    return {"tasks": sorted((_assignment_out(a, t) for a, t in rows), key=lambda x: order.get(x["status"], 9))}
+
+
+@app.get("/api/tasks/{assignment_id}")
+def get_my_task(assignment_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    a, t = _my_assignment(db, current_user, assignment_id)
+    return _assignment_out(a, t, work=True)
+
+
+@app.get("/api/tasks/{assignment_id}/text")
+def read_my_task_text(assignment_id: int, page: int = 1, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    """The task text in pages, while the task is open. After approval the result is in the user's History."""
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status == "approved":
+        raise HTTPException(status_code=403, detail="This task is approved and closed. Its result is in your History.")
+    pages = max(1, -(-len(t.text) // SHARED_PAGE_CHARS))
+    page = max(1, min(page, pages))
+    if page == 1:
+        _log_activity(current_user.id, current_user.username, "task.view", ref_id=t.id)
+    return {"page": page, "pages": pages, "chars": len(t.text), "page_chars": SHARED_PAGE_CHARS,
+            "text": t.text[(page - 1) * SHARED_PAGE_CHARS: page * SHARED_PAGE_CHARS]}
+
+
+@app.post("/api/tasks/{assignment_id}/run", status_code=202)
+def run_my_task(assignment_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work", "annotations.save"))):
+    """Analyse the task text as the task says (kind and languages). Usage counts like any analysis; the result also goes to the History."""
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status not in TASK_WORKABLE:
+        raise HTTPException(status_code=409, detail="This task was submitted. It can be changed only if the admin sends it back.")
+    doc_id = uuid.uuid4().hex
+    meta = {"user_id": current_user.id, "filename": f"Task: {t.title}"[:200], "size": len(t.text.encode("utf-8")), "chars": t.chars, "info": {}}
+    try:
+        with open(DOC_DIR / f"{doc_id}.txt", "w", encoding="utf-8", newline="") as out:      # exactly the task text: entity places refer to it
+            out.write(t.text)
+        (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
+        started = _start_document_job(current_user, doc_id, meta, DocumentAnalyzeRequest(source_lang=t.source_lang, target_lang=t.target_lang or "fr",
+                                                                                          mode=t.kind), task_assignment_id=a.id)
+    except Exception:
+        for ext in (".txt", ".json"):
+            (DOC_DIR / f"{doc_id}{ext}").unlink(missing_ok=True)
+        raise
+    db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id).update(
+        {TaskAssignmentDB.job_id: started["job_id"], TaskAssignmentDB.started_at: a.started_at or _utc_now(),
+         TaskAssignmentDB.status: "in_progress" if a.status == "assigned" else a.status}, synchronize_session=False)
+    db.commit()
+    _log_activity(current_user.id, current_user.username, "task.run", ref_id=t.id, chars=t.chars)
+    return started
+
+
+@app.put("/api/tasks/{assignment_id}/draft")
+def save_my_task(assignment_id: int, body: TaskDraft, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    """Save the user's corrections. The version must be the one the page loaded, so an older window cannot overwrite newer work."""
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status not in TASK_WORKABLE:
+        raise HTTPException(status_code=409, detail="This task was submitted. It can be changed only if the admin sends it back.")
+    if _task_job(a.id):
+        raise HTTPException(status_code=409, detail="Wait until the analysis is finished.")
+    values = {}
+    if body.translation is not None:
+        if t.kind == "ner":
+            raise HTTPException(status_code=400, detail="This task has no translation.")
+        if len(body.translation) > 4 * TASK_MAX_CHARS:
+            raise HTTPException(status_code=413, detail="The translation is too long.")
+        values[TaskAssignmentDB.draft_translation] = body.translation
+    if body.entities is not None:
+        if t.kind == "translate":
+            raise HTTPException(status_code=400, detail="This task has no entities.")
+        values[TaskAssignmentDB.draft_entities] = json.dumps(_clean_task_entities(t.text, body.entities), ensure_ascii=False)
+    if not values:
+        raise HTTPException(status_code=400, detail="Nothing to save.")
+    now = _utc_now()
+    values.update({TaskAssignmentDB.draft_version: TaskAssignmentDB.draft_version + 1, TaskAssignmentDB.saved_at: now,
+                   TaskAssignmentDB.started_at: a.started_at or now, TaskAssignmentDB.status: "in_progress" if a.status == "assigned" else a.status})
+    changed = db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id, TaskAssignmentDB.draft_version == body.version,
+                                                TaskAssignmentDB.status == a.status).update(values, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Your work changed in the meantime (another window, or an analysis finished). Please reload the task.")
+    _log_activity(current_user.id, current_user.username, "task.save", ref_id=t.id)
+    db.refresh(a)
+    return _assignment_out(a, t, work=True)
+
+
+@app.post("/api/tasks/{assignment_id}/submit")
+def submit_my_task(assignment_id: int, body: TaskSubmit, db: Session = Depends(get_db), current_user: UserDB = Depends(require_permission("tasks.work"))):
+    a, t = _my_assignment(db, current_user, assignment_id)
+    if a.status not in TASK_WORKABLE:
+        raise HTTPException(status_code=409, detail="This task was already submitted.")
+    if _task_job(a.id):
+        raise HTTPException(status_code=409, detail="Wait until the analysis is finished.")
+    if (t.kind in ("ner", "both") and a.draft_entities is None) or (t.kind in ("translate", "both") and not (a.draft_translation or "").strip()):
+        raise HTTPException(status_code=400, detail="Run the task first (or add your work), then submit it.")
+    now = _utc_now()
+    late = bool(t.due_at and now > t.due_at)
+    changed = db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id, TaskAssignmentDB.draft_version == body.version,
+                                                TaskAssignmentDB.status.in_(TASK_WORKABLE)).update(
+        {TaskAssignmentDB.status: "submitted", TaskAssignmentDB.submitted_at: now, TaskAssignmentDB.late: late}, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Your work changed in the meantime (another window, or an analysis finished). Please reload the task.")
+    _log_activity(current_user.id, current_user.username, "task.submit", ref_id=t.id, details="late" if late else None)
+    return {"status": "submitted", "late": late}
+
+
+# ── the admin's side ────────────────────────────────────────────────────────
+def _find_task(db: Session, task_id: int) -> TaskDB:
+    t = db.get(TaskDB, task_id)
+    if t is None:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return t
+
+
+def _find_assignment(db: Session, assignment_id: int) -> tuple:
+    a = db.get(TaskAssignmentDB, assignment_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail="This user does not have this task.")
+    return a, db.get(TaskDB, a.task_id), db.get(UserDB, a.user_id)
+
+
+@app.get("/api/admin/tasks")
+def admin_list_tasks(search: str = "", db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    q = db.query(TaskDB)
+    if search.strip():
+        q = q.filter(func.lower(TaskDB.title).like(f"%{search.strip().lower()}%"))
+    tasks = q.order_by(TaskDB.id.desc()).all()
+    counts: dict = {}
+    for tid, state, late, n in (db.query(TaskAssignmentDB.task_id, TaskAssignmentDB.status, TaskAssignmentDB.late, func.count(TaskAssignmentDB.id))
+                                .group_by(TaskAssignmentDB.task_id, TaskAssignmentDB.status, TaskAssignmentDB.late).all()):
+        c = counts.setdefault(tid, {**{s: 0 for s in TASK_STATES}, "late": 0, "total": 0})
+        c[state] = c.get(state, 0) + n
+        c["total"] += n
+        c["late"] += n if late else 0
+    empty = {**{s: 0 for s in TASK_STATES}, "late": 0, "total": 0}
+    return {"tasks": [{**_task_out(t), "counts": counts.get(t.id, empty)} for t in tasks], "max_chars": TASK_MAX_CHARS}
+
+
+@app.post("/api/admin/tasks", status_code=201)
+def admin_create_task(body: TaskCreate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    title = " ".join(body.title.split())
+    if not 1 <= len(title) <= 120:
+        raise HTTPException(status_code=400, detail="The title must have 1-120 characters.")
+    instructions = body.instructions.strip()
+    if len(instructions) > 2000:
+        raise HTTPException(status_code=400, detail="The instructions can have at most 2,000 characters.")
+    kind = (body.kind or "").strip().lower()
+    if kind not in TASK_KINDS:
+        raise HTTPException(status_code=400, detail="Choose what to do: ner, translate or both.")
+    target = (body.target_lang or "").strip()[:16] or None
+    if kind != "ner" and not target:
+        raise HTTPException(status_code=400, detail="Choose the language to translate into.")
+    if (body.text is None) == (body.shared_file_id is None):
+        raise HTTPException(status_code=400, detail="Give the task a text, or choose a file from the library (not both).")
+    if body.shared_file_id is not None:
+        f = _find_file(db, body.shared_file_id)
+        if not f.has_text:
+            raise HTTPException(status_code=400, detail="No text could be read from this file, so it cannot be a task.")
+        try:
+            text = _file_paths(f)[1].read_text(encoding="utf-8")
+        except OSError:
+            raise HTTPException(status_code=410, detail="The stored file is missing.")
+    else:
+        text = body.text
+    text = text.replace("\r\n", "\n").replace("\r", "\n")       # one kind of line end, so entity places stay right
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="The task text is empty.")
+    if len(text) > TASK_MAX_CHARS:
+        raise HTTPException(status_code=413, detail=f"The text has {len(text):,} characters; a task can have at most {TASK_MAX_CHARS:,}. "
+                                                    "Split it into several tasks.")
+    due_at = _last_day_utc(body.due_on, "the last day")
+    t = TaskDB(title=title, instructions=instructions or None, kind=kind, source_lang=(body.source_lang or "auto").strip()[:16] or "auto",
+               target_lang=target if kind != "ner" else None, text=text, chars=len(text), shared_file_id=body.shared_file_id,
+               due_on=body.due_on.strip() if due_at else None, due_at=due_at, created_by=admin.username, created_at=_utc_now())
+    db.add(t)
+    db.commit()
+    db.refresh(t)
+    _log_activity(admin.id, admin.username, "admin.task_create", ref_id=t.id, chars=t.chars)
+    return _task_out(t)
+
+
+@app.get("/api/admin/tasks/{task_id}")
+def admin_task_details(task_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    t = _find_task(db, task_id)
+    rows = (db.query(TaskAssignmentDB, UserDB).join(UserDB, UserDB.id == TaskAssignmentDB.user_id)
+            .filter(TaskAssignmentDB.task_id == task_id).all())
+    people = [{**_assignment_out(a, t, task=False), "user_id": u.id, "username": u.username} for a, u in rows]
+    return {**_task_out(t), "created_by": t.created_by, "text_preview": t.text[:1000],
+            "assignments": sorted(people, key=lambda x: x["username"].lower())}
+
+
+@app.patch("/api/admin/tasks/{task_id}")
+def admin_update_task(task_id: int, body: TaskUpdate, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Title, instructions and the last day can change; the text and the kind cannot (work may have started)."""
+    t = _find_task(db, task_id)
+    if body.title is not None:
+        title = " ".join(body.title.split())
+        if not 1 <= len(title) <= 120:
+            raise HTTPException(status_code=400, detail="The title must have 1-120 characters.")
+        t.title = title
+    if body.instructions is not None:
+        if len(body.instructions.strip()) > 2000:
+            raise HTTPException(status_code=400, detail="The instructions can have at most 2,000 characters.")
+        t.instructions = body.instructions.strip() or None
+    if body.due_on is not None:
+        t.due_at = _last_day_utc(body.due_on, "the last day")
+        t.due_on = body.due_on.strip() if t.due_at else None
+    db.commit()
+    db.refresh(t)
+    _log_activity(admin.id, admin.username, "admin.task_update", ref_id=task_id)
+    return _task_out(t)
+
+
+def _task_people(db: Session, task_id: int) -> list:
+    return db.query(UserDB.id, UserDB.username).join(TaskAssignmentDB, TaskAssignmentDB.user_id == UserDB.id).filter(TaskAssignmentDB.task_id == task_id).all()
+
+
+@app.post("/api/admin/tasks/{task_id}/cancel")
+def admin_cancel_task(task_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Users no longer see the task and running analyses stop. Results already in their History stay."""
+    t = _find_task(db, task_id)
+    if t.cancelled_at:
+        return {"message": "This task was already cancelled."}
+    t.cancelled_at = _utc_now()
+    people = _task_people(db, task_id)
+    db.commit()
+    for uid, name in people:
+        _log_activity(uid, name, "admin.task_cancel", actor=admin.username, ref_id=task_id)
+        _stop_jobs_without_access(uid)
+    return {"message": "Task cancelled.", "users": len(people)}
+
+
+@app.delete("/api/admin/tasks/{task_id}")
+def admin_delete_task(task_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Delete the task and everybody's work on it. Results already in the users' History stay."""
+    t = _find_task(db, task_id)
+    people = _task_people(db, task_id)
+    db.query(TaskAssignmentDB).filter(TaskAssignmentDB.task_id == task_id).delete(synchronize_session=False)
+    db.delete(t)
+    db.commit()
+    _log_activity(admin.id, admin.username, "admin.task_delete", ref_id=task_id, details=f"{len(people)} user(s) had it")
+    for uid, _name in people:
+        _stop_jobs_without_access(uid)
+    return {"message": "Task deleted.", "users": len(people)}
+
+
+def _plan_task(db: Session, t: TaskDB, body: TaskAssignBody) -> dict:
+    """Who would get this task and who cannot, with the reason. The same answer for the same data, so a send can check that nothing
+    changed since the preview."""
+    sources, groups, everyone = _collect_recipients(db, body.user_ids, body.group_ids, body.all_users)
+    have = {r[0] for r in db.query(TaskAssignmentDB.user_id).filter(TaskAssignmentDB.task_id == t.id)}
+    need = _task_needs(t.kind)
+    recipients, excluded = [], []
+    for uid in sorted(everyone, key=lambda i: everyone[i].username.lower()):
+        u = everyone[uid]
+        if _is_admin(u):
+            if ("user", None) in sources[uid]:
+                excluded.append({"id": uid, "username": u.username, "reason": "The admin cannot have tasks."})
+            continue                                # "all users" and groups never include the admin
+        if uid in have:
+            excluded.append({"id": uid, "username": u.username, "reason": "Already has this task"})
+            continue
+        missing = need - _permissions(u)
+        if missing:
+            reason = _STATE_REASONS.get(_access_state(u)) or (
+                "No permission to work on tasks" if "tasks.work" in missing else
+                "Cannot find entities (account policy)" if "ner.run" in missing else
+                "Cannot translate (account policy)" if "translate.run" in missing else "Cannot save results (account policy)")
+            excluded.append({"id": uid, "username": u.username, "reason": reason})
+            continue
+        via = sorted("chosen" if k == "user" else "all users" if k == "all" else f"group: {groups[g]}" for k, g in sources[uid])
+        recipients.append({"id": uid, "username": u.username, "via": via})
+    digest = hashlib.sha256(json.dumps([t.id, [[r["id"], r["via"]] for r in recipients], [[e["id"], e["reason"]] for e in excluded]]).encode()).hexdigest()
+    return {"recipients": recipients, "excluded": excluded, "fingerprint": digest}
+
+
+@app.post("/api/admin/tasks/{task_id}/assign/preview")
+def admin_preview_task(task_id: int, body: TaskAssignBody, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+    return _plan_task(db, _find_task(db, task_id), body)
+
+
+@app.post("/api/admin/tasks/{task_id}/assign", status_code=201)
+def admin_assign_task(task_id: int, body: TaskAssignBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Give the task exactly to the people the preview showed. Each gets their own copy; users who join a group later do not get it."""
+    t = _find_task(db, task_id)
+    if t.cancelled_at:
+        raise HTTPException(status_code=400, detail="This task was cancelled.")
+    plan = _plan_task(db, t, body)
+    if body.fingerprint != plan["fingerprint"]:
+        raise HTTPException(status_code=409, detail="The list of users changed since the preview. Please look at the new preview and send again.")
+    if not plan["recipients"]:
+        raise HTTPException(status_code=400, detail="Nobody in this choice can get the task.")
+    now = _utc_now()
+    for r in plan["recipients"]:
+        db.add(TaskAssignmentDB(task_id=t.id, user_id=r["id"], via=", ".join(r["via"])[:200], status="assigned", draft_version=0, late=False,
+                                assigned_at=now))
+    try:
+        db.commit()
+    except IntegrityError:                          # someone got it from another window in the meantime
+        db.rollback()
+        raise HTTPException(status_code=409, detail="The list of users changed since the preview. Please look at the new preview and send again.")
+    for r in plan["recipients"]:
+        _log_activity(r["id"], r["username"], "admin.task_assign", actor=admin.username, ref_id=t.id,
+                      details=f"task #{t.id}" + (f", last day {t.due_on}" if t.due_on else ""))
+    return {"assigned": len(plan["recipients"]), "excluded": len(plan["excluded"])}
+
+
+@app.get("/api/admin/task-assignments/{assignment_id}")
+def admin_open_task_work(assignment_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """One user's work on a task. Opening it is logged first: if the log row cannot be saved, the work is not shown."""
+    a, t, u = _find_assignment(db, assignment_id)
+    if not _log_activity(u.id, u.username, "admin.task_open", actor=admin.username, ref_id=t.id):
+        raise HTTPException(status_code=503, detail="Opening the work could not be logged, so it is not shown. Please try again.")
+    return {**_assignment_out(a, t, work=True), "user_id": u.id, "username": u.username, "text": t.text}
+
+
+def _review(db: Session, admin: UserDB, assignment_id: int, approve: bool, comment: str) -> dict:
+    a, t, u = _find_assignment(db, assignment_id)
+    comment = comment.strip()
+    if len(comment) > 1000:
+        raise HTTPException(status_code=400, detail="The comment can have at most 1,000 characters.")
+    if not approve and not comment:
+        raise HTTPException(status_code=400, detail="Write what should be changed.")
+    changed = db.query(TaskAssignmentDB).filter(TaskAssignmentDB.id == a.id, TaskAssignmentDB.status == "submitted").update(
+        {TaskAssignmentDB.status: "approved" if approve else "returned", TaskAssignmentDB.review_comment: comment or None,
+         TaskAssignmentDB.reviewed_at: _utc_now()}, synchronize_session=False)
+    db.commit()
+    if not changed:
+        raise HTTPException(status_code=409, detail="Only submitted work can be approved or sent back.")
+    _log_activity(u.id, u.username, "admin.task_approve" if approve else "admin.task_return", actor=admin.username, ref_id=t.id)
+    return {"status": "approved" if approve else "returned"}
+
+
+@app.post("/api/admin/task-assignments/{assignment_id}/approve")
+def admin_approve_task_work(assignment_id: int, body: TaskReview, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Approved work is final: the user cannot change it any more."""
+    return _review(db, admin, assignment_id, True, body.comment)
+
+
+@app.post("/api/admin/task-assignments/{assignment_id}/return")
+def admin_return_task_work(assignment_id: int, body: TaskReview, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Send the work back with a comment; the user changes it and submits it again."""
+    return _review(db, admin, assignment_id, False, body.comment)
+
+
+@app.delete("/api/admin/task-assignments/{assignment_id}")
+def admin_remove_task_user(assignment_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    a, t, u = _find_assignment(db, assignment_id)
+    db.delete(a)
+    db.commit()
+    _log_activity(u.id, u.username, "admin.task_unassign", actor=admin.username, ref_id=t.id)
+    _stop_jobs_without_access(u.id)
+    return {"message": f"@{u.username} no longer has this task."}
+
+
+def _csv_cell(value) -> str:
+    """A spreadsheet must not run a cell as a formula."""
+    s = "" if value is None else str(value)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+@app.get("/api/admin/tasks/{task_id}/export")
+def admin_export_task(task_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Who has the task and how far they are, as CSV (no text)."""
+    t = _find_task(db, task_id)
+    rows = (db.query(TaskAssignmentDB, UserDB).join(UserDB, UserDB.id == TaskAssignmentDB.user_id)
+            .filter(TaskAssignmentDB.task_id == task_id).order_by(func.lower(UserDB.username)).all())
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["username", "status", "late", "assigned_at", "started_at", "submitted_at", "reviewed_at", "entities", "translation_chars", "review_comment"])
+    for a, u in rows:
+        info = _assignment_out(a, t, task=False)
+        w.writerow([_csv_cell(v) for v in (u.username, a.status, "yes" if a.late else "no", a.assigned_at, a.started_at, a.submitted_at, a.reviewed_at,
+                                           info["entity_count"], info["translation_chars"], a.review_comment)])
+    _log_activity(admin.id, admin.username, "admin.task_export", ref_id=task_id)
+    return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": f"attachment; filename=task-{task_id}.csv", "X-Content-Type-Options": "nosniff"})
+
+
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(
     user_id: int,
@@ -3996,6 +4616,7 @@ def admin_delete_user(
     ann_ids = [r[0] for r in db.query(AnnotationDB.id).filter(AnnotationDB.user_id == user_id).all()]
     db.query(GroupMemberDB).filter(GroupMemberDB.user_id == user_id).delete()
     db.query(FileShareRecipientDB).filter(FileShareRecipientDB.user_id == user_id).delete()
+    db.query(TaskAssignmentDB).filter(TaskAssignmentDB.user_id == user_id).delete()
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()

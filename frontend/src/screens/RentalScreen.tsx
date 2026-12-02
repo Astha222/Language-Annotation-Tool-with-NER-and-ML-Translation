@@ -33,7 +33,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   'documents.upload': 'Upload documents',
   'export.use': 'Export your annotations',
   'shared.view': 'See files shared with you',
-  'tasks.work': 'Work on assigned tasks (coming later)',
+  'tasks.work': 'Work on tasks the admin gives you',
   'files.download': 'Download shared files',
 };
 
