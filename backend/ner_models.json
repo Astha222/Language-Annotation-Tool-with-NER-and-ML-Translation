@@ -7,7 +7,7 @@
       "licence": "Apache-2.0 (distilroberta-base); trained on CoNLL-2003, WNUT-2017, BTC (no FIN)",
       "labels": ["PER", "ORG", "LOC", "MISC"],
       "evidence": "English-EWT strict F1 0.762 +- 0.009 over 3 seeds (bert-base 0.703); evaluation/RESULTS.md, WS2b",
-      "note": "Mentor decision D1 (2026-11-25): best measured English model, so the English default. If these weights cannot be loaded (not published yet, no internet) the app falls back to 'fallback' and says so in the log and in GET /health/models."
+      "note": "Mentor decision D1 (2026-11-25): best measured English model, so the English default. If these weights cannot be loaded (for example no internet) the app falls back to 'fallback' and says so in the log and in GET /health/models."
     },
     "english-bert-base": {
       "source": "dslim/bert-base-NER",

@@ -146,7 +146,8 @@ The model was not checked for differences between groups of names.
 
 - **Weights and card:** Apache-2.0, like the base model `distilroberta-base` (the owner of the repository sets this when uploading).
 - **Training data:** WNUT-2017 and the Broad Twitter Corpus are CC-BY-4.0 (attribution required: please cite them, below). CoNLL-2003: the annotations are free to use, the underlying Reuters news text is
-  copyrighted, which is the usual accepted practice for models trained on CoNLL; **the project owner has still to confirm the terms** before the weights are published.
+  copyrighted and is not included here; publishing model weights trained on it is the usual practice for CoNLL models (for example `dslim/bert-base-NER`). The project owner
+  decided on 2 December 2026 to publish these weights on that basis. No dataset text is part of this repository.
 - The model is not derived from `Jean-Baptiste/roberta-large-ner-english` or any other fine-tuned NER model: it is trained from the plain `distilroberta-base` with the labels of the datasets above.
 
 ## Reproduce
