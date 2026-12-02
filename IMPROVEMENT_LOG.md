@@ -152,7 +152,6 @@ Before WS0 the project could not say which model was better, by how much, or whe
 number was wrong by 0.1. Now every number comes with a sample size, an interval, a saved prediction file and (for
 speed) the hardware. This is the measuring stick that WS1 to WS8 will be judged against.
 
-
 ---
 
 ## WS1. Quick wins
@@ -265,7 +264,6 @@ chunk/stride/batch settings (5), disk space (3), result cache (13). The ONNX ada
 Cold-start latency (17.4 s -> 0.09 s), CPU inefficiency (1.7-1.9x faster NER with identical output, document NER about 1.8x faster, a harmful batching default removed),
 repeat-work cost (cache), the broken offline Japanese model (4.4 -> 17.9), and disk-full failures (visible warning and a documented model location).
 
-
 ---
 
 ## WS2. English NER: large-model accuracy at small-model speed
@@ -319,7 +317,6 @@ zero-shot baselines. Experiment C (CoNLL-only) exists to give a fair zero-shot c
   B distilroberta without teacher (ablation), C distilroberta trained on news only (zero-shot control), D deberta-v3-small + teacher.
 - Differences from the plan: no extra unlabelled in-domain text (the plan suggests 100k-300k sentences; none is available without licence questions), so the teacher labels the 22,175 gold
   sentences only; one seed by default (the notebook has an optional cell for seeds 1 and 2).
-
 
 ### WS2 results (added after the Colab run, 2026-11-16)
 
@@ -375,7 +372,6 @@ INT8 of the student not evaluated for accuracy; the Pareto plot labels overlap s
 **Problems it solves for the project.** It shows that a small model can reach the accuracy of the large one on unseen names at 3x the speed of today's default, that the earlier "speed versus accuracy" choice
 (question 1 to the mentor) was a false choice, and, equally important, it shows how an easy-to-compute benchmark number (BTC 0.81, FIN 0.76) can be mostly memorisation, which changes what must be built next
 (an in-house gold set built from realistic documents).
-
 
 ---
 
@@ -437,7 +433,6 @@ MultiCoNER dev (about 500-850 sentences per language) gives wide intervals (abou
 Hindi, the project's core goal, now has measured accuracy (0.83 / 0.76 / 0.60 on three datasets), a much better model (+0.18 to +0.23 F1) with a clear CC0 licence that removes the release blocker for Hindi, and a faster one; the app no longer highlights whole clauses for Chinese;
 and the multilingual claims in the README are replaced by measured, caveated numbers.
 
-
 ### Indian regional languages: assessment (2026-11-17, requested by the owner after WS3)
 
 **Question:** are Bengali, Tamil, Telugu, Marathi, Gujarati, Kannada, Malayalam, Punjabi, Odia and Assamese supported? **Answer: not exposed; partly working underneath.**
@@ -457,7 +452,6 @@ Test-set sizes: as 51, bn 607, gu 1,076, kn 1,019, ml 974, mr 1,080, or 994, pa 
 (3) script-based detection for Odia and Assamese; (4) enable IndicTrans2 targets and compare with Azure on FLORES+/IN22; (5) only if needed, fine-tune or distil from IndicBERTv2 (MIT, 24 languages) with the WS2 Colab recipe; (6) transliteration (IndicXlit) for romanised input; (7) native-speaker test sets for priority languages.
 Open questions to the owner/mentor: which languages are the priority, the Hugging Face login, whether a 'beta' label is acceptable.
 
-
 ### Indian regional languages: first open-licence measurements (2026-11-17, after the owner's priorities: Hindi first, everything open source)
 Owner decisions: the mentor wants regional-language support with open-source models; Hindi is the top priority; the order of the other languages is mine. The owner created the Hugging Face login (read token, user `muskan-424`; the token was never shown in the chat).
 Full table in `evaluation/RESULTS.md` ("Indian languages: open-licence NER candidates"). Summary (strict F1, 300 sentences per language): `ai4bharat/IndicNER` (MIT) beats the unlicensed old model on Bengali (+0.158), Gujarati (+0.084) and Tamil (+0.101), ties on Telugu, and is **worse on Marathi (-0.112)**
@@ -465,7 +459,6 @@ and on Hindi (0.704 against 0.827 for the CC0 Hindi model). **The Hindi-only CC0
 **Correction of an earlier statement:** the WS3 text that Hindi "loses date highlighting" was wrong; the old model predicted 0 dates on 4,472 Hindi sentences (documents corrected, see the correction note in WS3, 3.6).
 Operational problems: IndicNER's weights download stalled twice (xet transfer, then a slow route) and succeeded with `HF_HUB_DISABLE_XET=1`; the laptop was overloaded (CPU 100%, under 1 GB RAM free; VS Code background processes), the machine suspended during one run (a 21,410 s timing artefact), and the evaluation of the remaining five languages was not run.
 Proposed language order (owner asked for my arrangement): Hindi, Marathi (now 0.79 with no new model), Bengali, Tamil, Telugu, Gujarati, Kannada, Malayalam, Punjabi, Odia, Assamese; beta-label thresholds (Stable F1 >= 0.75 with CI floor >= 0.70 on >= 500 human-labelled sentences, Beta 0.50-0.75, Experimental < 0.50) proposed and awaiting the owner's and mentor's agreement.
-
 
 ### Colab evaluation package and the per-language status table (2026-11-17, evening)
 - **Beta thresholds agreed by the owner** and implemented in `backend/language_status.py`: stable = strict F1 >= 0.75, lower end of the 95% range >= 0.70, >= 500 human-labelled sentences, open licence, and a test made by native speakers; beta = 0.50-0.75 or any
@@ -477,7 +470,6 @@ Proposed language order (owner asked for my arrangement): Hindi, Marathi (now 0.
   the Hugging Face token is read from a Colab secret, never typed. To make this possible the entity clean-up code moved from `main.py` into `backend/ner_clean.py` (no web imports; `main.py` imports it, behaviour unchanged, all tests pass), `run_all.py` loads the web app only for `app`,
   and `eval_ner.make_pipeline` uses a GPU when present. Verified in a clean folder with no web app: the Assamese test set scored through the bundle (the Hindi model scored 0.467 [0.300, 0.609] on Assamese against 0.196 for the old model; 51 sentences).
 
-
 ### Indian languages on the full test sets (Colab GPU, 2026-11-17) - results
 Notebook `WS3_Evaluate_Models_Colab.ipynb` run by the owner (Hugging Face token supplied as a Colab secret; results returned as `ws3_runs.zip`, 39 prediction files, copied into `evaluation/runs/`). The old model's Colab scores equal the laptop's (reproducibility check). Full table: `evaluation/RESULTS.md`, section "Indian languages on full test sets".
 - **The CC0 Hindi-only model `indicbert-hi-ner-naamapadam` is the best open-licence model on Hindi and eight other languages**: Marathi 0.831, Bengali 0.808, Tamil 0.750, Telugu 0.854, Gujarati 0.825, Kannada 0.826, Malayalam 0.847, Punjabi 0.732 (strict F1, 600-1,080 sentences each), +0.10 to +0.29 over IndicNER (MIT) and ahead of the unlicensed old model everywhere.
@@ -486,7 +478,6 @@ Notebook `WS3_Evaluate_Models_Colab.ipynb` run by the owner (Hugging Face token 
 - **Per-language status table regenerated** (`backend/language_status.json`): Hindi, Marathi, Bengali, Tamil, Telugu, Gujarati, Kannada, Malayalam beta (the only missing condition is "no test made by native speakers yet"), Punjabi beta (F1 0.73 < 0.75 as well), Assamese beta (0.50, 51 sentences, wide range), Odia experimental. No language is "stable" until the native-speaker condition is met.
 - **Caveats recorded:** in-domain test sets (Hindi falls from 0.827 on Naamapadam to 0.755 on HiNER and 0.601 on MultiCoNER; the other languages have no independent test); silver training labels; ORG is the weakest type (0.57-0.75); offline translation into these languages unmeasured.
 - **Recommendation to the owner / mentor:** (1) add an *independent test set* condition to "stable" (the Hindi spread shows why); (2) decide whether Naamapadam's annotators count as native speakers; (3) offer the eight beta languages in the app (language list, one NER model for all of them, status badges), keep Odia hidden, treat Assamese as experimental until a larger test set exists.
-
 
 ### Regional languages offered in the app + GLiNER prepared (2026-11-18)
 Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages first; keep the Hindi model (indicbert, CC0) as the Hindi default; GLiNER may be evaluated again (it had been excluded earlier on the owner's instruction).
@@ -500,7 +491,6 @@ Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages fi
 - **Not verified live:** an end-to-end run of the app with a Marathi, Bengali and Tamil sentence crashed twice with a segmentation fault while loading the model (0.6-1.6 GB RAM free, 0.6 GB disk free); the model file passes size and sha256 checks, so this is the laptop's memory, not the model.
   The routing is covered by unit tests and the model's accuracy was measured through the evaluation path.
 - **Constraints recorded against the brief:** Rule 10 (5 GB free) cannot be met (0.6 GB free). Rule 5: the Hindi default was changed in WS3 before the brief existed; the owner chose to keep it.
-
 
 ### 2026-11-18 - E1 (seen / unseen), annotation artefacts, GLiNER results, and CORRECTIONS to WS2
 - **Goal:** brief task A1 / E1: report accuracy on entities a model could have memorised versus entities it has not seen; add GLiNER as a candidate.
@@ -835,3 +825,15 @@ Owner's decisions (after reading `NEXT_STEPS_WS3-WS8.md`): regional languages fi
 - **Frontend:** *Share as example* in All Outputs and on approved task work, Admin Panel > Shared work (title, note, show the author, send with preview, who can see it, shares, delete), a *Shared work* part in *Shared with me*, and a note in *My Access* for authors.
 - **Tests:** 11 new backend tests. The whole suite (548) passes on SQLite and on a temporary PostgreSQL 18 server, except 2 that need the real models. A Step 4 database (72d6900) was upgraded on PostgreSQL: the old login and the Step 4 task stay, and making a copy, sending it, reading it, copying it once (the second time 409), the author's count and deleting the author (no rows left) all work. In headless Edge (temporary SQLite, fake NER and MongoDB) 15 of 15 Step 5 checks pass three runs in a row, at desktop and 390 px width, and the Step 2 (45), Step 3 (23) and Step 4 (25) checks still pass on the same build.
 - **Not tested:** real models, real MongoDB, Oracle and real phones.
+
+### 2026-12-02 17:11 - The server did not start with SQLAlchemy 2.1 (database driver)
+- **What happened:** on the AWS server the backend stopped at start with `No module named 'psycopg'`. `requirements.txt` asks for `sqlalchemy>=2.0` and installs only `psycopg2-binary`. A new install got SQLAlchemy 2.1, which uses psycopg (version 3) for a URL like `postgresql://...`; 2.0 used psycopg2. The server was kept running by writing `postgresql+psycopg2://` in its own compose file.
+- **Fix:** `database_url()` gives a PostgreSQL URL without a driver (`postgresql://` and the old `postgres://`) the installed driver: `postgresql+psycopg2://`. A URL that names a driver is kept. So the compose files, `.env` and hosts that hand out `DATABASE_URL` all work with SQLAlchemy 2.0 and 2.1. SQLAlchemy is not pinned: the server runs on 2.1 with the explicit driver.
+- **Checked:** in a separate environment with SQLAlchemy 2.1.9 the old URL fails with the same error and the new one picks psycopg2. On the laptop (2.0.48) the deploy tests (two new) and the whole suite pass; against a temporary PostgreSQL 18 server a plain `postgresql://` URL connects through psycopg2, and the job and admin tests pass.
+- **After merging:** the server's own change to its compose file is no longer needed (it can stay; it names the same driver).
+
+### 2026-12-02 18:05 - The model for the other languages did not load on the server (protobuf)
+- **Found:** on 2 Dec the live server's `/health/models` showed the `ner_multi` preload failing with "requires the protobuf library". So entity recognition for languages without their own model (fr, es, de, zh, ar, ja, ru: `multi-davlan-hrl`) did not work on the server. The Docker image installs only `requirements.txt`, which did not list protobuf; the laptop has protobuf 5.29.6 installed for other reasons, so local runs and tests never showed it.
+- **Checked on the laptop with protobuf blocked from import (cached models, no download):** `Davlan/xlm-roberta-base-ner-hrl` fails to build its tokenizer exactly as on the server and works with protobuf; `dslim/bert-base-NER` works either way; `indicbert-hi` works either way through the app's existing `tokenizer.json` path (its config names a transformers 5 class, handled since earlier).
+- **Fix:** `protobuf>=4.25,<6` in `backend/requirements.txt` (the laptop's 5.29.6 is inside the range); a test checks that protobuf, sentencepiece and psycopg2-binary are listed (it fails without the change). The server needs a rebuilt image after this is merged.
+- **Also seen on the server, not a code problem:** English runs on the fallback `dslim/bert-base-NER`, because the B-noFIN weights are not reachable (their Hugging Face page answers 401) and no local copy is configured there.

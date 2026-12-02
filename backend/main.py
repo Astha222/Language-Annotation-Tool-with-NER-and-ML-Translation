@@ -36,9 +36,15 @@ logger = logging.getLogger(__name__)
 
 def database_url(env=os.environ) -> str:
     """POSTGRES_URL, else DATABASE_URL (the name Railway, Heroku and Render give their Postgres), else a local default.
-    The old "postgres://" scheme some hosts still hand out is not accepted by SQLAlchemy 2, so it is rewritten to "postgresql://"."""
+
+    A PostgreSQL URL without a driver gets the one in requirements.txt, psycopg2: SQLAlchemy 2.0 picked psycopg2 for "postgresql://",
+    but 2.1 picks psycopg (version 3), which is not installed, so the server would not start. The old "postgres://" scheme, which
+    SQLAlchemy 2 refuses, is handled the same way. A URL that names its driver (e.g. "postgresql+psycopg://") is kept as it is."""
     url = (env.get("POSTGRES_URL") or env.get("DATABASE_URL") or "").strip() or "postgresql://postgres:postgres@localhost:5432/annotationtool"
-    return "postgresql://" + url[len("postgres://"):] if url.startswith("postgres://") else url
+    for scheme in ("postgresql://", "postgres://"):
+        if url.startswith(scheme):
+            return "postgresql+psycopg2://" + url[len(scheme):]
+    return url
 
 POSTGRES_URL       = database_url()
 MONGO_URL          = os.getenv("MONGO_URL",    "mongodb://localhost:27017")
