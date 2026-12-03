@@ -26,7 +26,8 @@ private history, and export everything.
 | Translation | 9 languages in any direction; offline open models by default, Azure optional |
 | Language detection | Automatic, or choose the source language yourself |
 | Documents | Upload, extract text (PDF line-break repair included), analyse and translate as a background job |
-| History and export | Per-user history; export to JSON, CSV, Excel, TXT, XML or PDF |
+| Entity correction | Fix the model's entities by hand, one sentence at a time (change, add, remove, mark as doubtful, new labels), on the Annotate and Review pages |
+| History and export | Per-user history; export to JSON, CSV, Excel, TXT, XML or PDF; training formats CoNLL/BIO and JSONL |
 | Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; rented IDs with limits |
 
 ## Requirements
