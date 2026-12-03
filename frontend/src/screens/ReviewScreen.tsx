@@ -7,6 +7,8 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
 import { LANGUAGE_NAMES } from '../utils/languages';
+import EntityEditor from '../components/EntityEditor';
+import { EditEntity, allPlaced, placeEntities, forSaving } from '../utils/entityEdit';
 
 const NER_COLORS: Record<string, { bg: string; text: string; label: string }> = {
   PER:  { bg: '#e3f2fd', text: '#1565c0', label: 'Person' },
@@ -79,7 +81,7 @@ function NerBadges({ nerJson }: { nerJson: string | null }) {
 }
 
 export default function ReviewScreen() {
-  const { token } = useAuth();
+  const { token, can } = useAuth();
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
   const [items, setItems]           = useState<ReviewItem[]>([]);
@@ -93,7 +95,12 @@ export default function ReviewScreen() {
   const [editId, setEditId]         = useState<number | null>(null);
   const [editOrig, setEditOrig]     = useState('');
   const [editTrans, setEditTrans]   = useState('');
-  const [editNer, setEditNer]       = useState('');
+  const [editBaseText, setEditBase] = useState('');                 // the full saved text, to see whether the text was changed
+  const [editEntities, setEditEnts] = useState<any[]>([]);           // the full saved entity list (the queue sends at most 200)
+  const [opening, setOpening]       = useState<number | null>(null); // entry being loaded for Edit or Correct entities
+  // Correct entities: the same editor as on the Annotate page, on the full saved entry
+  const [correct, setCorrect]       = useState<{ id: number; key: number; text: string; entities: any[]; lang: string } | null>(null);
+  const [correctDirty, setCorrectDirty] = useState(false);
   const [saving, setSaving]         = useState(false);
   const [rejectId, setRejectId]     = useState<number | null>(null);
   const [rejectNote, setRejectNote] = useState('');
@@ -175,26 +182,92 @@ export default function ReviewScreen() {
     } catch { showToast('Failed to reset', 'error'); }
   };
 
+  // The queue clips long entries (text and at most 200 entities), so Edit and Correct entities load the full saved entry first;
+  // saving the clipped copy would cut the stored text and entities.
+  const loadFull = async (id: number) => {
+    const full = (await axios.get(`${BACKEND_URL}/api/annotations/${id}`, authHeaders())).data;
+    let entities: any[] = [];
+    try { const parsed = full.ner_tags ? JSON.parse(full.ner_tags) : []; entities = Array.isArray(parsed) ? parsed : []; } catch { entities = []; }
+    return { full, entities };
+  };
+
+  const confirmDiscard = () =>
+    !correctDirty || Platform.OS !== 'web' || typeof window === 'undefined'
+    || window.confirm('Your entity corrections are not saved. Close the editor anyway?');
+
+  const closeCorrect = () => {
+    if (!confirmDiscard()) return false;
+    setCorrect(null); setCorrectDirty(false);
+    return true;
+  };
+
+  // ── Correct entities ────────────────────────────────────
+  const openCorrect = async (item: ReviewItem) => {
+    if (correct?.id === item.id) { closeCorrect(); return; }
+    if (!closeCorrect()) return;
+    setOpening(item.id);
+    try {
+      const { full, entities } = await loadFull(item.id);
+      if (entities.length && !allPlaced(entities)) {
+        showToast('This entry is a document summary: its entities have no place in the text, so they cannot be corrected here.', 'info');
+        return;
+      }
+      setEditId(null);
+      setExpanded(item.id);
+      setCorrect({ id: item.id, key: Date.now(), text: full.original_text || '', entities, lang: full.source_lang || item.source_lang || 'auto' });
+    } catch (e: any) {
+      if (e?.response?.status !== 401) showToast(e?.response?.data?.detail || 'Could not load the entry', 'error');
+    } finally { setOpening(null); }
+  };
+
+  const saveCorrect = async (entities: EditEntity[]) => {
+    if (!correct) return;
+    const id = correct.id;
+    const res = await axios.patch(`${BACKEND_URL}/api/annotations/${id}`, { ner_tags: JSON.stringify(entities) }, authHeaders());
+    setItems(prev => prev.map(it => it.id === id ? { ...it, ...res.data } : it));
+    showToast('Entities saved — review status reset to Pending', 'success');
+  };
+
+  const tagSentence = async (sentence: string): Promise<any[]> => {
+    const res = await axios.post(`${BACKEND_URL}/api/ner`, { text: sentence, lang: correct?.lang || 'auto' }, authHeaders());
+    return res.data.entities || [];
+  };
+
   // ── Edit actions ────────────────────────────────────────
-  const startEdit = (item: ReviewItem) => {
-    setEditId(item.id);
-    setEditOrig(item.original_text);
-    setEditTrans(item.translated_text || '');
-    setEditNer(item.ner_tags || '[]');
-    setExpanded(item.id);
+  const startEdit = async (item: ReviewItem) => {
+    if (!closeCorrect()) return;
+    setOpening(item.id);
+    try {
+      const { full, entities } = await loadFull(item.id);
+      setEditId(item.id);
+      setEditOrig(full.original_text || '');
+      setEditBase(full.original_text || '');
+      setEditTrans(full.translated_text || '');
+      setEditEnts(entities);
+      setExpanded(item.id);
+    } catch (e: any) {
+      if (e?.response?.status !== 401) showToast(e?.response?.data?.detail || 'Could not load the entry', 'error');
+    } finally { setOpening(null); }
   };
 
   const handleSaveEdit = async () => {
     if (editId === null) return;
     setSaving(true);
     try {
-      const res = await axios.patch(
-        `${BACKEND_URL}/api/annotations/${editId}`,
-        { original_text: editOrig, translated_text: editTrans || null, ner_tags: editNer },
-        authHeaders(),
-      );
+      const body: Record<string, string | null> = { original_text: editOrig, translated_text: editTrans || null };
+      // Changed text: entities with a place move to where their words are now; those whose words are gone are dropped.
+      // A document summary (entities without a place) is left as it is.
+      let dropped = 0;
+      if (editOrig !== editBaseText && editEntities.length && allPlaced(editEntities)) {
+        const moved = forSaving(placeEntities(editOrig, editEntities.map(({ start, end, ...rest }) => rest)));
+        dropped = editEntities.length - moved.length;
+        body.ner_tags = JSON.stringify(moved);
+      }
+      const res = await axios.patch(`${BACKEND_URL}/api/annotations/${editId}`, body, authHeaders());
       setItems(prev => prev.map(it => it.id === editId ? { ...it, ...res.data } : it));
-      showToast('Saved — review status reset to Pending', 'success');
+      showToast(dropped
+        ? `Saved. ${dropped} entit${dropped === 1 ? 'y was' : 'ies were'} dropped because the words are no longer in the text.`
+        : 'Saved — review status reset to Pending', dropped ? 'info' : 'success');
       setEditId(null);
     } catch (e: any) {
       showToast(e?.response?.data?.detail || 'Save failed', 'error');
@@ -272,6 +345,7 @@ export default function ReviewScreen() {
           {items.map(item => {
             const isExpanded = expanded === item.id;
             const isEditing  = editId === item.id;
+            const isCorrecting = correct?.id === item.id;
             const st = STATUS_STYLES[item.review_status] || STATUS_STYLES.pending;
 
             return (
@@ -315,8 +389,12 @@ export default function ReviewScreen() {
                       <Text style={styles.resetBtnText}>Reset</Text>
                     </TouchableOpacity>
                   )}
-                  <TouchableOpacity style={styles.editBtn} onPress={() => isEditing ? handleCancelEdit() : startEdit(item)}>
-                    <Text style={styles.editBtnText}>{isEditing ? 'Cancel' : 'Edit'}</Text>
+                  <TouchableOpacity style={styles.editBtn} disabled={opening !== null}
+                    onPress={() => isEditing ? handleCancelEdit() : startEdit(item)}>
+                    <Text style={styles.editBtnText}>{isEditing ? 'Cancel' : opening === item.id && !isCorrecting ? 'Loading…' : 'Edit'}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.correctBtn} disabled={opening !== null} onPress={() => openCorrect(item)}>
+                    <Text style={styles.correctBtnText}>{isCorrecting ? 'Close editor' : opening === item.id ? 'Loading…' : 'Correct entities'}</Text>
                   </TouchableOpacity>
                 </View>
 
@@ -335,7 +413,7 @@ export default function ReviewScreen() {
                 ) : null}
 
                 {/* Expanded details */}
-                {isExpanded && !isEditing && (
+                {isExpanded && !isEditing && !isCorrecting && (
                   <View style={styles.expandedContent}>
                     {item.translated_text ? (
                       <View style={styles.section}>
@@ -352,6 +430,23 @@ export default function ReviewScreen() {
                     </View>
                   </View>
                 )}
+
+                {/* Correct entities: the Annotate page's editor */}
+                {isCorrecting && correct ? (
+                  <View style={styles.correctBox}>
+                    <Text style={styles.editFormTitle}>Correct entities</Text>
+                    <EntityEditor
+                      key={correct.key}
+                      text={correct.text}
+                      initialEntities={correct.entities}
+                      editable
+                      onSave={saveCorrect}
+                      onTagSentence={can('ner.run') ? tagSentence : undefined}
+                      onDirtyChange={setCorrectDirty}
+                    />
+                    <Text style={styles.editHint}>Saving resets the review status to Pending; approve the entry when it is right.</Text>
+                  </View>
+                ) : null}
 
                 {/* Edit mode */}
                 {isEditing && (
@@ -380,18 +475,9 @@ export default function ReviewScreen() {
                       placeholderTextColor="#aaa"
                     />
 
-                    <Text style={styles.editLabel}>Entities (JSON array)</Text>
-                    <TextInput
-                      style={[styles.editInput, { fontFamily: Platform.OS === 'web' ? 'monospace' : undefined }]}
-                      multiline
-                      numberOfLines={5}
-                      value={editNer}
-                      onChangeText={setEditNer}
-                      placeholder='[{"word":"…","entity_group":"PER","score":0.99}]'
-                      placeholderTextColor="#aaa"
-                    />
                     <Text style={styles.editHint}>
-                      Editing entities resets review status to Pending.
+                      To fix entities use Correct entities. If you change the text here, each entity moves to where its words are now,
+                      and entities whose words are gone are dropped. Saving resets the review status to Pending.
                     </Text>
 
                     <View style={styles.editBtns}>
@@ -536,6 +622,12 @@ const styles = StyleSheet.create({
     backgroundColor: '#EDE9FE', borderWidth: 1.5, borderColor: '#c4b5fd',
   },
   editBtnText: { color: '#7c3aed', fontWeight: '700', fontSize: 13 },
+  correctBtn: {
+    paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10,
+    backgroundColor: '#eff6ff', borderWidth: 1.5, borderColor: '#93c5fd',
+  },
+  correctBtnText: { color: '#1d4ed8', fontWeight: '700', fontSize: 13 },
+  correctBox: { marginTop: 12, paddingTop: 14, borderTopWidth: 1, borderTopColor: '#EDE9FE' },
 
   reviewNote: { flexDirection: 'row', backgroundColor: '#fffbeb', borderRadius: 10, padding: 10, marginBottom: 6 },
   reviewNoteLabel: { fontSize: 12, fontWeight: '700', color: '#b45309' },

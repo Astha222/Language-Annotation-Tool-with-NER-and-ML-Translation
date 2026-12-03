@@ -10,6 +10,8 @@ import { useAuth } from '../context/AuthContext';
 import { exportPdf } from '../utils/pdfExport';
 import { entitiesToText } from '../utils/entities';
 import { makeSheet } from '../utils/xlsxSafe';
+import EntityEditor from '../components/EntityEditor';
+import { EditEntity, allPlaced } from '../utils/entityEdit';
 
 import { BACKEND_URL } from '../config';
 
@@ -136,6 +138,8 @@ export default function HomeScreen() {
   const [savedId, setSavedId]                   = useState<number | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const [showExportMenu, setShowExportMenu]     = useState(false);
+  // Typed text that went through NER opens in the correction editor; a new key starts a fresh editor (and drops its undo history).
+  const [editorSeed, setEditorSeed]             = useState<{ key: number; text: string; entities: any[] } | null>(null);
 
   // document (file upload) mode
   const [doc, setDoc]                           = useState<DocInfo | null>(null);
@@ -186,7 +190,7 @@ export default function HomeScreen() {
   const resetResults = () => {
     setNerResults([]); setTranslationResult(''); setDetectedLang(''); setSaved(false); setSavedId(null);
     setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote('');
-    setNerRan(false); setTransRan(false);
+    setNerRan(false); setTransRan(false); setEditorSeed(null);
   };
 
   const handleTextChange = (text: string) => {
@@ -495,6 +499,37 @@ export default function HomeScreen() {
     };
   };
 
+  // Only entities with a place in the text can be corrected (the summary of a document has none).
+  const openEditor = (text: string, entities: any[]) => {
+    setEditorSeed(entities.length === 0 || allPlaced(entities) ? { key: Date.now(), text, entities } : null);
+  };
+
+  // Save corrected entities: change the saved entry, or save a new one if the analysis was not saved.
+  const saveCorrections = async (entities: EditEntity[]) => {
+    const tags = JSON.stringify(entities);
+    if (savedId !== null) {
+      await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, { ner_tags: tags }, authHeaders());
+    } else {
+      const res = await axios.post(`${BACKEND_URL}/api/annotations`, {
+        original_text: editorSeed?.text ?? inputText,
+        translated_text: translationResult || null,
+        ner_tags: tags,
+        source_lang: detectedLang || (sourceLang !== 'auto' ? sourceLang : 'en'),
+        target_lang: targetLang || 'fr',
+      }, authHeaders());
+      setSavedId(res.data.id);
+    }
+    setNerResults(entities);
+    setSaved(true);
+  };
+
+  // Tag Sentence: run the model again on one sentence only.
+  const tagOneSentence = async (sentence: string): Promise<any[]> => {
+    const lang = detectedLang || (sourceLang !== 'auto' ? sourceLang : 'auto');
+    const res = await axios.post(`${BACKEND_URL}/api/ner`, { text: sentence, lang }, authHeaders());
+    return res.data.entities || [];
+  };
+
   const handleAnalyzeNer = async () => {
     if (nerLoading || transLoading || bothLoading || uploading) return;
     if (doc) { await analyzeDocument('ner'); return; }
@@ -513,6 +548,7 @@ export default function HomeScreen() {
       const nerEntities = await executeNer(inputText, srcLang);
       setNerResults(nerEntities);
       setNerRan(true);
+      openEditor(inputText, nerEntities);
       lastAnalyzedText.current = inputText;
 
       startStep('Saving…');
@@ -622,6 +658,7 @@ export default function HomeScreen() {
         nerEntities = nerOutcome.value;
         setNerResults(nerEntities);
         setNerRan(true);
+        openEditor(inputText, nerEntities);
         nerSuccess = true;
       } else {
         console.error('NER failed during combined run', nerOutcome.reason);
@@ -1094,8 +1131,24 @@ export default function HomeScreen() {
             </View>
           ) : null}
 
-          {/* NER Results */}
-          {nerResults.length > 0 ? (
+          {/* NER Results: typed text opens in the correction editor, a document shows its entity summary */}
+          {editorSeed && !doc && !nerLoading && !bothLoading ? (
+            <View style={styles.resultBlock}>
+              <View style={styles.resultBlockHeader}>
+                <Text style={styles.resultBlockTitle}>Named Entities - check and correct</Text>
+              </View>
+              <EntityEditor
+                key={editorSeed.key}
+                text={editorSeed.text}
+                initialEntities={editorSeed.entities}
+                editable={canEdit}
+                readOnlyNote="Correcting entities needs the permission to edit your own annotations. Ask the admin for it."
+                onSave={saveCorrections}
+                onTagSentence={canNer ? tagOneSentence : undefined}
+                onChange={setNerResults}
+              />
+            </View>
+          ) : nerResults.length > 0 ? (
             <View style={styles.resultBlock}>
               <View style={styles.resultBlockHeader}>
                 <Text style={styles.resultBlockTitle}>Named Entities</Text>
