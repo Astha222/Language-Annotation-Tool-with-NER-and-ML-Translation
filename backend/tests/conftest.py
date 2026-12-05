@@ -126,6 +126,7 @@ def isolated(main_module, monkeypatch, tmp_path, tmp_path_factory):
         m._blocked_until[name] = 0.0
     _stop_job_threads(m)
     m.JOBS.clear()
+    m._LOGIN_FAILS.clear()                 # every test starts below the failed-login limit (all tests share one client address)
     db = m.SessionLocal()                  # saved jobs (M6) must not leak from one test into the next
     db.query(m.JobDB).delete()
     db.commit()

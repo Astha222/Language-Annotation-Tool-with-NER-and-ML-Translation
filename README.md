@@ -28,7 +28,7 @@ private history, and export everything.
 | Documents | Upload, extract text (PDF line-break repair included), analyse and translate as a background job |
 | Entity correction | Fix the model's entities by hand, one sentence at a time (change, add, remove, mark as doubtful, new labels), on the Annotate and Review pages |
 | History and export | Per-user history; export to JSON, CSV, Excel, TXT, XML or PDF; training formats CoNLL/BIO and JSONL |
-| Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; rented IDs with limits |
+| Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; co-admins chosen by the admin; rented IDs with limits; failed-login limit |
 
 ## Requirements
 
@@ -79,7 +79,8 @@ Everything is set in `backend/.env`; [`backend/.env.example`](backend/.env.examp
 |---|---|
 | `POSTGRES_URL`, `MONGO_URL` | Databases |
 | `JWT_SECRET` | Login token secret - generate one: `python -c "import secrets; print(secrets.token_hex(32))"` |
-| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL` | **The one and only admin** is the account named by `ADMIN_USERNAME`; if it is empty, nobody is admin. The account is created at startup with `ADMIN_PASSWORD` (8-72 bytes; the email is optional). If the username is already registered, that account becomes admin only when `ADMIN_PASSWORD` is its password; otherwise the server logs an error and changes no role. Once the admin is in place, any other admin becomes a normal user. The admin panel and the API cannot create or promote another admin, and nobody can register the admin's username or email. Changing `ADMIN_PASSWORD` does not change an existing admin's password (use the admin panel) |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL` | **The one and only admin** is the account named by `ADMIN_USERNAME`; if it is empty, nobody is admin. The account is created at startup with `ADMIN_PASSWORD` (8-72 bytes; the email is optional). If the username is already registered, that account becomes admin only when `ADMIN_PASSWORD` is its password; otherwise the server logs an error and changes no role. Once the admin is in place, any other admin becomes a normal user. The admin panel and the API cannot create or promote another admin, and nobody can register the admin's username or email. Changing `ADMIN_PASSWORD` does not change an existing admin's password: change it in *My Access*, or run `python reset_admin_password.py` (Docker: `docker compose exec backend python reset_admin_password.py`) to set it to `ADMIN_PASSWORD`. These settings belong to one installation: anyone who clones the repository gets their own database and their own admin, never access to yours |
+| `LOGIN_MAX_FAILURES`, `LOGIN_MAX_FAILURES_PER_IP`, `LOGIN_WINDOW_SECONDS` | Failed-login limit: after 5 wrong passwords for one username from one address, or 30 from one address, that address waits until 15 minutes have passed since the oldest failure (also with the right password). Counted in the server's memory. Behind a reverse proxy set `FORWARDED_ALLOW_IPS` so the server sees each visitor's address (the deploy files do this) |
 | `TRANSLATION_PROVIDERS` | Which translators to use, in order (default `azure,local`) |
 | `AZURE_TRANSLATOR_KEY`, `AZURE_TRANSLATOR_REGION` | Optional Azure AI Translator |
 | `LOCAL_MT_BEAMS` | Offline translation quality/speed (1 = fastest, 4 = best) |
@@ -111,6 +112,11 @@ Every account has only the access the administrator gives it (least privilege). 
   Registration and *My Access* tell users what the admin can see. The admin's list of saved work shows previews of up to 200 characters.
   **Opening the full text** is read-only and logged first: if the log entry cannot be saved, the text is not shown.
 * **User details** (Admin Panel > click a username): status, last login, groups, usage and activity for chosen dates (whole days in Indian time), and saved work.
+* **Co-admins:** the admin (the *owner*) can make an account a co-admin (Admin Panel > Users & IDs > *Make co-admin*) and remove that at any time; it works from the account's next request.
+  A co-admin uses the admin panel for normal accounts (approve, access, rentals, groups, files, tasks, shared work) but cannot open or change the owner's account or any
+  co-admin's account (its own included, so nobody reviews their own work), cannot see their saved texts, and cannot make co-admins. Its actions are logged under its own name.
+  A co-admin's role stays *user*, so restarting the server keeps it; disabling the account ends it.
+* **Passwords:** every account can change its own password in *My Access*; that ends every other login of the account.
 * **Account control:** *Force logout* ends all logins of an account (the user can log in again). *Disable* stops logins, keeps all data, and can have a reason that only
   the admin sees. *Delete* removes the account and its saved work for ever, and the server asks for the exact username (`confirm_username`).
 * **Groups** (Admin Panel > Groups) are lists of users for sending files, tasks and shared work to them. A user can be in several groups. **A group gives no permission**,

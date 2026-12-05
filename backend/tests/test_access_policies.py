@@ -137,7 +137,8 @@ def test_the_admin_cannot_choose_invalid_access(client, admin, new_account, poli
 # ── every route ─────────────────────────────────────────────────────────────
 PUBLIC = {("GET", "/"), ("GET", "/api/languages"), ("GET", "/health/models"), ("GET", "/api/health"),
           ("POST", "/api/auth/register"), ("POST", "/api/auth/login")}
-OWN_STATUS = {("GET", "/api/auth/me"), ("GET", "/api/rental/status"), ("POST", "/api/rental/request"), ("POST", "/api/jobs/{job_id}/cancel")}
+OWN_STATUS = {("GET", "/api/auth/me"), ("GET", "/api/rental/status"), ("POST", "/api/rental/request"), ("POST", "/api/jobs/{job_id}/cancel"),
+              ("POST", "/api/auth/change-password")}
 
 
 def _routes(m):

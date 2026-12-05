@@ -18,6 +18,9 @@ services:
       DOC_DIR: /data/docs                 # uploaded documents survive a restart, so interrupted jobs can resume
       FILE_DIR: /data/files               # files the admin stores for sharing (back them up with the database)
       RESULT_CACHE_PATH: /data/results.sqlite
+      # Trust X-Forwarded-For from Caddy, so the backend sees each visitor's address (used to limit failed logins per address).
+      # Safe only because the backend is not published: nothing but Caddy can reach it (see expose below).
+      FORWARDED_ALLOW_IPS: "*"
     volumes:
       - backend-data:/data
     expose:

@@ -141,6 +141,7 @@ class UserDB(Base):
     session_version     = Column(Integer, default=0)            # part of every login; "log out everywhere" increases it
     last_login_at       = Column(String(50), nullable=True)     # kept here because old activity rows are deleted
     disabled_reason     = Column(String(300), nullable=True)    # the admin's own note; the user never sees it
+    portal_admin        = Column(Boolean, default=False)        # co-admin: the owner gave this account the admin portal (see _is_coadmin)
     created_at          = Column(String(50), nullable=True)
     annotations         = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
 
@@ -413,6 +414,7 @@ _USER_COLUMN_MIGRATIONS = [
     ("session_version",    "INTEGER DEFAULT 0"),
     ("last_login_at",      "VARCHAR(50)"),
     ("disabled_reason",    "VARCHAR(300)"),
+    ("portal_admin",       "BOOLEAN DEFAULT FALSE"),
     ("created_at",         "VARCHAR(50)"),
 ]
 
@@ -466,6 +468,31 @@ def _is_admin(user: UserDB) -> bool:
     change, may have given it to others). Without ADMIN_USERNAME nobody is admin."""
     name = _admin_username()
     return bool(name) and user.role == "admin" and user.username.lower() == name
+
+
+def _is_coadmin(user: UserDB) -> bool:
+    """A co-admin: an account the owner (the one admin, _is_admin) gave the admin portal. It is never the owner, and a disabled account
+    is not a co-admin while it is disabled. The role stays "user", so startup (seed_admin_from_env) never touches it."""
+    return bool(getattr(user, "portal_admin", False)) and not _is_admin(user) and user.is_active is not False
+
+
+def _can_use_admin_portal(user: UserDB) -> bool:
+    return _is_admin(user) or _is_coadmin(user)
+
+
+def _protected_account(user: UserDB) -> bool:
+    """Accounts that only the owner may open or change: the owner and every co-admin (also a co-admin's own account, so nobody can
+    approve their own work or give themselves more)."""
+    return _is_admin(user) or bool(getattr(user, "portal_admin", False))
+
+
+OWNER_ONLY_MESSAGE = "Only the owner can open or change the owner's account or a co-admin's account."
+
+
+def _guard_target(actor: UserDB, target: Optional[UserDB]):
+    """403 when a co-admin acts on the owner or on a co-admin. The owner may act on every account."""
+    if target is not None and not _is_admin(actor) and _protected_account(target):
+        raise HTTPException(status_code=403, detail=OWNER_ONLY_MESSAGE)
 
 
 def _reserved_for_admin(username: str, email: str) -> bool:
@@ -893,6 +920,8 @@ def _user_to_out(user: UserDB) -> dict:
         "rent_used_chars": int(user.rent_used_chars or 0),
         "access_policy": user.access_policy if user.access_policy in access_policy.POLICIES else access_policy.NO_ACCESS,
         "access_policy_label": "Administrator" if _is_admin(user) else access_policy.label(user.access_policy),
+        "is_owner": _is_admin(user),
+        "portal_admin": _is_coadmin(user),
         "access_extras": list(access_policy.parse_extras(user.access_extras)),
         "access_state": _access_state(user),
         "access_message": ACCESS_MESSAGES.get(_access_state(user)),
@@ -1029,9 +1058,76 @@ def require_permission(*needed: str, any_of: bool = False):
 
 
 def require_admin(current_user: UserDB = Depends(get_current_user)) -> UserDB:
-    if not _is_admin(current_user):
+    """The admin portal: the owner or a co-admin. Routes about one account also stop a co-admin there (require_admin_for_account,
+    _guard_target); what only the owner may do uses require_owner."""
+    if not _can_use_admin_portal(current_user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
     return current_user
+
+
+def require_owner(current_user: UserDB = Depends(get_current_user)) -> UserDB:
+    if not _is_admin(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can do this.")
+    return current_user
+
+
+def require_admin_for_account(user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)) -> UserDB:
+    """require_admin for /api/admin/users/{user_id}...: a co-admin may not open or change the owner or a co-admin."""
+    if not _is_admin(admin):
+        _guard_target(admin, db.query(UserDB).filter(UserDB.id == user_id).first())
+    return admin
+
+
+# ── failed logins ─────────────────────────────────────────────────────────
+# Wrong passwords are counted per (client address, username) and per client address, in this process's memory (the server runs one
+# worker). Behind the deploy's Caddy the client address comes from X-Forwarded-For (FORWARDED_ALLOW_IPS in deploy/oracle/docker-compose.yml).
+# The account key includes the address, so somebody guessing from one place cannot lock the real admin out everywhere.
+LOGIN_WINDOW_SECONDS      = max(60, int(os.getenv("LOGIN_WINDOW_SECONDS", "900")))
+LOGIN_MAX_FAILURES        = max(1, int(os.getenv("LOGIN_MAX_FAILURES", "5")))
+LOGIN_MAX_FAILURES_PER_IP = max(1, int(os.getenv("LOGIN_MAX_FAILURES_PER_IP", "30")))
+_LOGIN_FAILS: dict = {}
+_LOGIN_FAILS_LOCK = threading.Lock()
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _failures_wait(limits: list) -> int:
+    """Seconds until another try is allowed: 0 if every (key, limit) is below its limit."""
+    now, wait = time.monotonic(), 0
+    with _LOGIN_FAILS_LOCK:
+        for key, limit in limits:
+            times = [t for t in _LOGIN_FAILS.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+            if times:
+                _LOGIN_FAILS[key] = times
+            else:
+                _LOGIN_FAILS.pop(key, None)
+            if len(times) >= limit:
+                wait = max(wait, int(times[0] + LOGIN_WINDOW_SECONDS - now) + 1)
+    return wait
+
+
+def _record_failure(*keys):
+    now = time.monotonic()
+    with _LOGIN_FAILS_LOCK:
+        if len(_LOGIN_FAILS) > 20000:                       # memory bound: forget entries whose window has passed
+            for k in [k for k, v in _LOGIN_FAILS.items() if not v or now - v[-1] >= LOGIN_WINDOW_SECONDS]:
+                del _LOGIN_FAILS[k]
+        for key in keys:
+            _LOGIN_FAILS.setdefault(key, []).append(now)
+
+
+def _clear_failures(*keys):
+    with _LOGIN_FAILS_LOCK:
+        for key in keys:
+            _LOGIN_FAILS.pop(key, None)
+
+
+def _too_many_failures(wait: int, what: str = "failed logins"):
+    minutes = max(1, (wait + 59) // 60)
+    raise HTTPException(status_code=429, detail=f"Too many {what}. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+                        headers={"Retry-After": str(wait)})
 
 # -------------------------------------------------------
 # Pydantic Models
@@ -1073,6 +1169,8 @@ class UserOut(BaseModel):
     access_policy: str = access_policy.NO_ACCESS
     access_policy_label: str = ""
     access_extras: List[str] = []
+    is_owner: bool = False                      # the one admin (ADMIN_USERNAME)
+    portal_admin: bool = False                  # a co-admin: may use the admin portal, given by the owner
     access_state: str = "pending"
     access_message: Optional[str] = None
     permissions: List[str] = []
@@ -1863,14 +1961,21 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
     return out
 
 @app.post("/api/auth/login", response_model=Token)
-def login_user(user: UserLogin, db: Session = Depends(get_db)):
+def login_user(user: UserLogin, request: Request, db: Session = Depends(get_db)):
+    address = _client_address(request)
+    account_key, address_key = ("login", address, user.username.strip().lower()), ("login-ip", address)
+    wait = _failures_wait([(account_key, LOGIN_MAX_FAILURES), (address_key, LOGIN_MAX_FAILURES_PER_IP)])
+    if wait:                                        # refused before the password is checked, also a correct one: guessing must stop
+        _too_many_failures(wait)
     db_user = db.query(UserDB).filter(UserDB.username == user.username).first()
     if not db_user or not verify_password(user.password, db_user.hashed_password):
+        _record_failure(account_key, address_key)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    _clear_failures(account_key)
     if db_user.is_active is False:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -2156,6 +2261,37 @@ def export_annotations(
             status_code=400,
             detail=f"Unsupported export format '{format}'. Supported formats: conll, jsonl (or omit for raw JSON list)."
         )
+
+
+class PasswordChange(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@app.post("/api/auth/change-password", response_model=Token)
+def change_own_password(body: PasswordChange, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    """Every account, also one that waits for approval, may change its own password. Every other login of the account ends (the
+    new password changes the token fingerprint, and the session number goes up); the caller gets a new token and stays logged in."""
+    key = ("password", current_user.id)
+    wait = _failures_wait([(key, LOGIN_MAX_FAILURES)])
+    if wait:
+        _too_many_failures(wait, "wrong current passwords")
+    if not verify_password(body.current_password, current_user.hashed_password):
+        _record_failure(key)
+        raise HTTPException(status_code=400, detail="Your current password is not correct.")
+    _clear_failures(key)
+    if len(body.new_password) < 8 or len(body.new_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="The new password must be 8-72 bytes.")
+    if verify_password(body.new_password, current_user.hashed_password):
+        raise HTTPException(status_code=400, detail="Choose a new password that is different from the current one.")
+    current_user.hashed_password = get_password_hash(body.new_password)
+    current_user.session_version = int(current_user.session_version or 0) + 1
+    db.commit()
+    db.refresh(current_user)
+    _log_activity(current_user.id, current_user.username, "password_change")
+    token = create_access_token({"sub": current_user.username, "acc": _account_fingerprint(current_user.hashed_password),
+                                 "ver": int(current_user.session_version or 0)})
+    return {"access_token": token, "token_type": "bearer"}
 
 
 # =======================================================
@@ -3136,6 +3272,7 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
     active_users = sum(1 for u in users if u.is_active is not False)
     disabled_users = total_users - active_users
     admin_users = sum(1 for u in users if _is_admin(u))
+    coadmin_users = sum(1 for u in users if _is_coadmin(u))
     rented_users = [u for u in users if u.is_rented]
     rented_active = sum(1 for u in rented_users if u.rent_status == "active")
     rented_expired = sum(1 for u in rented_users if u.rent_status == "expired")
@@ -3160,6 +3297,7 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
         "active_users": active_users,
         "disabled_users": disabled_users,
         "admin_users": admin_users,
+        "coadmin_users": coadmin_users,
         "rented_active": rented_active,
         "rented_expiring_soon": rented_expiring_soon,
         "rented_expired": rented_expired,
@@ -3227,7 +3365,7 @@ def admin_set_access(
     user_id: int,
     body: AdminAccessUpdate,
     db: Session = Depends(get_db),
-    admin: UserDB = Depends(require_admin),
+    admin: UserDB = Depends(require_admin_for_account),
 ):
     """Approve an account, or change what it may do. It takes effect with the account's next request."""
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
@@ -3343,7 +3481,7 @@ def _ist_range(start: str, end: str) -> tuple:
 def _activity_query(db: Session, user: UserDB, low: str, high: str):
     """Rows about this account. For the admin also what the admin did to other accounts."""
     about = ActivityLogDB.user_id == user.id
-    if _is_admin(user):
+    if _can_use_admin_portal(user):
         about = or_(about, ActivityLogDB.actor == user.username)
     return db.query(ActivityLogDB).filter(about, ActivityLogDB.created_at >= low, ActivityLogDB.created_at < high)
 
@@ -3356,7 +3494,7 @@ def _find_user(db: Session, user_id: int) -> UserDB:
 
 
 @app.get("/api/admin/users/{user_id}")
-def admin_user_details(user_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+def admin_user_details(user_id: int, db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin_for_account)):
     user = _find_user(db, user_id)
     _sync_user_rental_expiry(user, db)
     last_login = user.last_login_at or db.query(func.max(ActivityLogDB.created_at)).filter(
@@ -3369,7 +3507,7 @@ def admin_user_details(user_id: int, db: Session = Depends(get_db), _admin: User
 
 @app.get("/api/admin/users/{user_id}/usage")
 def admin_user_usage(user_id: int, start: str = "", end: str = "",
-                     db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+                     db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin_for_account)):
     """How much the account used each feature. Only successful work counts; failures are counted separately."""
     user = _find_user(db, user_id)
     low, high, first, last = _ist_range(start, end)
@@ -3395,7 +3533,7 @@ def admin_user_usage(user_id: int, start: str = "", end: str = "",
 
 @app.get("/api/admin/users/{user_id}/activity")
 def admin_user_activity(user_id: int, start: str = "", end: str = "", action: str = "", result: str = "all", page: int = 1, limit: int = 25,
-                        db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
+                        db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin_for_account)):
     user = _find_user(db, user_id)
     low, high, first, last = _ist_range(start, end)
     if result not in ("all", "ok", "failed"):
@@ -3418,7 +3556,7 @@ def admin_user_activity(user_id: int, start: str = "", end: str = "", action: st
 
 
 @app.post("/api/admin/users/{user_id}/logout")
-def admin_force_logout(user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+def admin_force_logout(user_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin_for_account)):
     """End every login of this account on all devices. The user can log in again; use Disable to prevent that."""
     user, admin_name = _find_user(db, user_id), admin.username
     username = user.username
@@ -3427,6 +3565,27 @@ def admin_force_logout(user_id: int, db: Session = Depends(get_db), admin: UserD
     db.commit()
     _log_activity(user_id, username, "admin.force_logout", actor=admin_name)
     return {"message": f"@{username} is logged out on all devices."}
+
+
+class PortalAccessBody(BaseModel):
+    portal_admin: bool
+
+
+@app.patch("/api/admin/users/{user_id}/portal")
+def admin_set_portal_access(user_id: int, body: PortalAccessBody, db: Session = Depends(get_db), owner: UserDB = Depends(require_owner)):
+    """Only the owner: make an account a co-admin, or end that. It takes effect with the account's next request."""
+    target = _find_user(db, user_id)
+    if _is_admin(target):
+        raise HTTPException(status_code=400, detail="The owner always has the admin portal.")
+    if body.portal_admin and target.is_active is False:
+        raise HTTPException(status_code=400, detail="Enable the account first.")
+    if bool(target.portal_admin) != body.portal_admin:
+        target.portal_admin = body.portal_admin
+        db.commit()
+        db.refresh(target)
+        _log_activity(target.id, target.username, "admin.portal_access", actor=owner.username,
+                      details="given" if body.portal_admin else "removed")
+    return _admin_user_out(db, target)
 
 
 # ── groups ──────────────────────────────────────────────────────────────────
@@ -4542,6 +4701,7 @@ def admin_assign_task(task_id: int, body: TaskAssignBody, db: Session = Depends(
 def admin_open_task_work(assignment_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
     """One user's work on a task. Opening it is logged first: if the log row cannot be saved, the work is not shown."""
     a, t, u = _find_assignment(db, assignment_id)
+    _guard_target(admin, u)
     if not _log_activity(u.id, u.username, "admin.task_open", actor=admin.username, ref_id=t.id):
         raise HTTPException(status_code=503, detail="Opening the work could not be logged, so it is not shown. Please try again.")
     return {**_assignment_out(a, t, work=True), "user_id": u.id, "username": u.username, "text": t.text}
@@ -4549,6 +4709,7 @@ def admin_open_task_work(assignment_id: int, db: Session = Depends(get_db), admi
 
 def _review(db: Session, admin: UserDB, assignment_id: int, approve: bool, comment: str) -> dict:
     a, t, u = _find_assignment(db, assignment_id)
+    _guard_target(admin, u)                         # nobody approves their own work
     comment = comment.strip()
     if len(comment) > 1000:
         raise HTTPException(status_code=400, detail="The comment can have at most 1,000 characters.")
@@ -4579,6 +4740,7 @@ def admin_return_task_work(assignment_id: int, body: TaskReview, db: Session = D
 @app.delete("/api/admin/task-assignments/{assignment_id}")
 def admin_remove_task_user(assignment_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
     a, t, u = _find_assignment(db, assignment_id)
+    _guard_target(admin, u)
     db.delete(a)
     db.commit()
     _log_activity(u.id, u.username, "admin.task_unassign", actor=admin.username, ref_id=t.id)
@@ -4814,6 +4976,7 @@ def admin_make_shared_annotation(body: SharedAnnotationCreate, db: Session = Dep
     if not original.strip():
         raise HTTPException(status_code=400, detail="This work has no text.")
     owner = db.get(UserDB, owner_id) if owner_id is not None else None
+    _guard_target(admin, owner)                     # a co-admin does not copy the owner's or a co-admin's work
     title = _clean_title(body.title, "Shared example")
     # logged first, before this session writes anything (SQLite has one writer at a time, and the log uses its own connection)
     if not _log_activity(owner.id if owner else None, owner.username if owner else "unknown", "admin.annotation_snapshot", actor=admin.username,
@@ -4984,7 +5147,7 @@ def admin_update_user(
     user_id: int,
     body: AdminUserUpdate,
     db: Session = Depends(get_db),
-    admin: UserDB = Depends(require_admin),
+    admin: UserDB = Depends(require_admin_for_account),
 ):
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
     if not target:
@@ -5034,7 +5197,7 @@ def admin_delete_user(
     user_id: int,
     confirm_username: str = "",
     db: Session = Depends(get_db),
-    admin: UserDB = Depends(require_admin),
+    admin: UserDB = Depends(require_admin_for_account),
 ):
     """Delete an account and everything it saved. The caller must repeat the exact username. Disabling keeps the data and is the normal choice."""
     if user_id == admin.id:
@@ -5077,7 +5240,7 @@ def admin_grant_or_renew_rent(
     user_id: int,
     body: AdminRentGrant,
     db: Session = Depends(get_db),
-    admin: UserDB = Depends(require_admin),
+    admin: UserDB = Depends(require_admin_for_account),
 ):
     if body.duration_days < 1 or body.duration_days > 3650:
         raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
@@ -5139,7 +5302,7 @@ def admin_update_rent(
     user_id: int,
     body: AdminRentPatch,
     db: Session = Depends(get_db),
-    admin: UserDB = Depends(require_admin),
+    admin: UserDB = Depends(require_admin_for_account),
 ):
     target = db.query(UserDB).filter(UserDB.id == user_id).first()
     if not target:
@@ -5233,6 +5396,7 @@ def admin_decide_rental_request(
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
 
+    _guard_target(admin, target)
     if body.decision == "approved" and _is_admin(target):
         raise HTTPException(status_code=400, detail="Admin accounts do not use ID rentals.")
     now = datetime.now(timezone.utc)
@@ -5313,6 +5477,11 @@ def admin_list_annotations(
 ):
     limit, page = max(1, min(limit, 200)), max(1, min(page, 1_000_000))
     q = db.query(AnnotationDB)
+    if not _is_admin(_admin):                       # a co-admin does not see the texts of the owner or of co-admins
+        protected = [u.id for u in db.query(UserDB).filter(or_(UserDB.role == "admin", UserDB.portal_admin == True)).all()  # noqa: E712
+                     if _protected_account(u)]
+        if protected:
+            q = q.filter(AnnotationDB.user_id.notin_(protected))
     if review_status in ("pending", "approved", "rejected"):
         q = q.filter(AnnotationDB.review_status == review_status)
     if user_id is not None:
@@ -5341,6 +5510,7 @@ def admin_open_annotation(annotation_id: int, db: Session = Depends(get_db), adm
     if not row:
         raise HTTPException(status_code=404, detail="Annotation not found")
     owner = db.query(UserDB).filter(UserDB.id == row.user_id).first() if row.user_id is not None else None
+    _guard_target(admin, owner)
     try:
         mongo_doc = ner_collection.find_one({"annotation_id": annotation_id})
     except PyMongoError as e:
