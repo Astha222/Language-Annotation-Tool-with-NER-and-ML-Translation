@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  TextInput, ActivityIndicator,
+  TextInput, ActivityIndicator, Platform,
 } from 'react-native';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
@@ -59,6 +59,8 @@ interface AdminUser {
   access_extras: string[];
   access_state: string;
   created_at: string | null;
+  is_owner?: boolean;       // the one admin
+  portal_admin?: boolean;   // a co-admin (given by the owner)
 }
 
 interface RentReq {
@@ -107,6 +109,8 @@ const DURATION_PRESETS = [7, 15, 30, 90];
 
 export default function AdminScreen() {
   const { token, user: currentAdmin } = useAuth();
+  // The owner manages everybody; a co-admin manages normal accounts only (the server checks this too)
+  const viewerIsOwner = !!currentAdmin?.is_owner || currentAdmin?.role === 'admin';
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
   const [tab, setTab] = useState<AdminTab>('users');
@@ -289,6 +293,21 @@ export default function AdminScreen() {
     } catch (err: any) {
       showToast(err?.response?.data?.detail || 'Create failed', 'error');
     } finally { setSaving(false); }
+  };
+
+  // ── Co-admins (owner only) ────────────────────────────────
+  const handleTogglePortal = async (u: AdminUser) => {
+    const give = !u.portal_admin;
+    if (give && Platform.OS === 'web' && typeof window !== 'undefined' && !window.confirm(
+      `Make @${u.username} a co-admin?\n\nA co-admin can approve and manage normal accounts, files, tasks and shared work. ` +
+      'Only you can open or change admin accounts, and you can remove this at any time.')) return;
+    try {
+      await axios.patch(`${BACKEND_URL}/api/admin/users/${u.id}/portal`, { portal_admin: give }, authHeaders());
+      showToast(give ? `@${u.username} is now a co-admin` : `@${u.username} is no longer a co-admin`, 'success');
+      await loadAll();
+    } catch (err: any) {
+      showToast(err?.response?.data?.detail || 'Update failed', 'error');
+    }
   };
 
   // ── User Account Actions ──────────────────────────────────
@@ -589,6 +608,7 @@ export default function AdminScreen() {
             ) : (
               users.map((u) => {
                 const isSelf = u.id === currentAdmin?.id;
+                const locked = (u.role === 'admin' || !!u.portal_admin) && !viewerIsOwner;   // the owner's or a co-admin's account
                 const expiringSoon = u.is_rented && u.rent_status === 'active' && u.rent_days_left !== null && u.rent_days_left <= 3;
                 return (
                   <View key={u.id} style={styles.card}>
@@ -599,12 +619,12 @@ export default function AdminScreen() {
                         </View>
                         <View style={{ flex: 1 }}>
                           <View style={styles.badgeRow}>
-                            <TouchableOpacity onPress={() => setDetailsId(u.id)}>
-                              <Text style={[styles.username, { textDecorationLine: 'underline' }]}>@{u.username}</Text>
+                            <TouchableOpacity onPress={() => { if (!locked) setDetailsId(u.id); }} disabled={locked}>
+                              <Text style={[styles.username, !locked && { textDecorationLine: 'underline' }]}>@{u.username}</Text>
                             </TouchableOpacity>
-                            <View style={[styles.badge, u.role === 'admin' ? styles.badgeAdmin : styles.badgeUser]}>
-                              <Text style={[styles.badgeText, u.role === 'admin' ? styles.textAdmin : styles.textUser]}>
-                                {u.role.toUpperCase()}
+                            <View style={[styles.badge, u.role === 'admin' || u.portal_admin ? styles.badgeAdmin : styles.badgeUser]}>
+                              <Text style={[styles.badgeText, u.role === 'admin' || u.portal_admin ? styles.textAdmin : styles.textUser]}>
+                                {u.role === 'admin' ? 'OWNER' : u.portal_admin ? 'CO-ADMIN' : 'USER'}
                               </Text>
                             </View>
                             <View style={[styles.badge, u.is_active ? styles.badgeGreen : styles.badgePink]}>
@@ -648,7 +668,15 @@ export default function AdminScreen() {
                       </View>
                     ) : null}
 
+                    {locked ? (
+                      <Text style={styles.email}>Only the owner can open or change this account.</Text>
+                    ) : (
                     <View style={styles.actionRow}>
+                      {viewerIsOwner && u.role !== 'admin' && u.is_active ? (
+                        <TouchableOpacity style={styles.actViolet} onPress={() => handleTogglePortal(u)}>
+                          <Text style={styles.actVioletText}>{u.portal_admin ? 'Remove co-admin' : 'Make co-admin'}</Text>
+                        </TouchableOpacity>
+                      ) : null}
                       <TouchableOpacity style={styles.actGhost} onPress={() => setDetailsId(u.id)}>
                         <Text style={styles.actGhostText}>Details</Text>
                       </TouchableOpacity>
@@ -691,6 +719,7 @@ export default function AdminScreen() {
                         </>
                       ) : null}
                     </View>
+                    )}
                   </View>
                 );
               })

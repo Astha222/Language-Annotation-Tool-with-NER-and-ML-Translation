@@ -29,7 +29,8 @@ function AppInner() {
   const canSidebar = Platform.OS === 'web' && width >= 768;
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const sidebarAnim = useRef(new Animated.Value(SIDEBAR_W)).current;
-  const isAdmin = user?.role === 'admin';
+  const isAdmin = user?.role === 'admin';                     // the owner (the one admin)
+  const isCoadmin = !isAdmin && !!user?.portal_admin;        // given the admin portal by the owner
 
   useEffect(() => {
     Animated.timing(sidebarAnim, {
@@ -51,11 +52,11 @@ function AppInner() {
     if (can('tasks.work') && !isAdmin) base.push({ key: 'tasks', label: 'My Tasks', letter: 'T' });
     if (can('shared.view') && !isAdmin) base.push({ key: 'shared', label: 'Shared with me', letter: 'S' });
     base.push({ key: 'rent', label: 'My Access', letter: 'M' });
-    if (isAdmin) {
+    if (isAdmin || isCoadmin) {
       base.push({ key: 'admin', label: 'Admin Panel', letter: 'P' });
     }
     return base;
-  }, [isAdmin, can]);
+  }, [isAdmin, isCoadmin, can]);
 
   const currentTab: Tab = navItems.some((item) => item.key === activeTab) ? activeTab : navItems[0].key;
 
@@ -123,9 +124,9 @@ function AppInner() {
           <View style={styles.userArea}>
             <View style={styles.userChip}>
               <Text style={styles.userGreeting} numberOfLines={1}>@{user?.username}</Text>
-              {isAdmin ? (
+              {isAdmin || isCoadmin ? (
                 <View style={styles.adminBadge}>
-                  <Text style={styles.adminBadgeText}>ADMIN</Text>
+                  <Text style={styles.adminBadgeText}>{isAdmin ? 'ADMIN' : 'CO-ADMIN'}</Text>
                 </View>
               ) : user?.is_rented ? (
                 <View style={styles.rentedBadge}>
@@ -162,7 +163,11 @@ function AppInner() {
       {/* ACCESS STATE BANNER (waiting for approval, expired, suspended, revoked) */}
       {user?.access_message ? (
         <View style={styles.warningStrip}>
-          <Text style={styles.warningStripText}>{user.access_message}</Text>
+          <Text style={styles.warningStripText}>
+            {isCoadmin && user.access_state === 'pending'
+              ? 'You can use the Admin Panel. Annotate, History and the other features need an access policy from the owner.'
+              : user.access_message}
+          </Text>
           <TouchableOpacity style={styles.warningStripBtn} onPress={() => setActiveTab('rent')}>
             <Text style={styles.warningStripBtnText}>My Access</Text>
           </TouchableOpacity>
@@ -215,7 +220,7 @@ function AppInner() {
                     {user?.username || 'Connected'}
                   </Text>
                   <Text style={styles.sidebarFooterSub} numberOfLines={1}>
-                    {isAdmin ? 'Administrator'
+                    {isAdmin ? 'Administrator' : isCoadmin ? 'Co-admin'
                       : user?.access_state !== 'active' ? (user?.access_state || 'pending').toUpperCase()
                       : user?.is_rented ? `Rented · ${user.rent_days_left ?? 0}d left`
                       : user?.access_policy_label || 'Standard Account'}

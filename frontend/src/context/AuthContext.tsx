@@ -8,6 +8,8 @@ export interface AuthUser {
   username: string;
   email: string;
   role?: string;
+  is_owner?: boolean;       // the one admin (ADMIN_USERNAME)
+  portal_admin?: boolean;   // a co-admin: may use the admin portal
   is_active?: boolean;
   is_rented?: boolean;
   rent_status?: string;

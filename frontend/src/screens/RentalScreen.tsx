@@ -6,6 +6,7 @@ import {
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
+import ChangePassword from '../components/ChangePassword';
 
 interface RentalRequestItem {
   id: number;
@@ -350,6 +351,8 @@ export default function RentalScreen() {
           )}
         </View>
       </View>
+
+      <ChangePassword />
     </ScrollView>
   );
 }
