@@ -1338,6 +1338,7 @@ class AnnotationUpdate(BaseModel):
     ner_tags:        Optional[str] = None
     source_lang:     Optional[str] = None
     target_lang:     Optional[str] = None
+    checked:         Optional[List[List[int]]] = None   # the parts of the text a person has checked: [[start, end], ...]
 
 class AnnotationResponse(BaseModel):
     id:              int
@@ -1352,6 +1353,7 @@ class AnnotationResponse(BaseModel):
     review_notes:    Optional[str] = None
     reviewed_by:     Optional[str] = None
     reviewed_at:     Optional[str] = None
+    checked_percent: Optional[int] = None  # how much of the text was marked checked in the line / row / column editor
     class Config:
         from_attributes = True
 
@@ -1971,10 +1973,65 @@ def _build_response(row: AnnotationDB, mongo_doc, clip: bool = False) -> Annotat
         review_notes    = getattr(row, "review_notes", None),
         reviewed_by     = getattr(row, "reviewed_by", None),
         reviewed_at     = getattr(row, "reviewed_at", None),
+        checked_percent = mongo_doc.get("checked_percent") if mongo_doc else None,
     )
 
+# ── structure and "checked" progress of a saved text (line / row / column correction) ──
+# A document keeps its layout (doc_extract: PDF pages or spreadsheet cells) as compact JSON next to its entities, and the
+# parts a person marked as checked as merged [start, end] character ranges. Units (lines, sentences, rows, cells) are
+# worked out by the frontend from the text and the layout, so a range checked as a row also counts in column mode.
+MAX_CHECKED_SPANS = 200_000
+HEAVY_FIELDS = {"layout_json": 0, "checked": 0}     # left out of reads that only need the entities
+
+
+def _merge_spans(spans) -> list:
+    out: list = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def _valid_checked(raw: list, text_len: int) -> list:
+    if len(raw) > MAX_CHECKED_SPANS:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_CHECKED_SPANS:,} checked ranges.")
+    for span in raw:
+        if len(span) != 2 or not 0 <= span[0] < span[1] <= text_len:
+            raise HTTPException(status_code=400, detail="Each checked range must be [start, end] inside the text.")
+    return _merge_spans([list(s) for s in raw])
+
+
+def _checked_percent(text: str, spans: list) -> int:
+    """Share of the visible characters (not spaces or line breaks) inside the checked ranges, 0-100."""
+    total = sum(1 for ch in text if not ch.isspace())
+    if not total:
+        return 0
+    done = sum(1 for s, e in spans for ch in text[s:e] if not ch.isspace())
+    return min(100, int(100 * done / total))
+
+
+def _mongo_changes(row, update) -> dict:
+    """The Mongo update for an edit of a saved annotation (PUT or PATCH). New entities replace the old ones; a changed text drops
+    the layout and the checked ranges (their places belonged to the old text); checked ranges (PUT only) are validated and merged."""
+    changes: dict = {"$set": {}, "$unset": {}}
+    if update.ner_tags is not None:
+        changes["$set"]["ner_tags"] = _parse_ner_tags(update.ner_tags)
+    final_text = update.original_text if update.original_text is not None else (row.original_text or "")
+    if final_text != (row.original_text or ""):
+        changes["$unset"] = {"layout_json": "", "checked": "", "checked_percent": ""}
+    checked = getattr(update, "checked", None)
+    if checked is not None:
+        spans = _valid_checked(checked, len(final_text))
+        changes["$set"].update({"checked": spans, "checked_percent": _checked_percent(final_text, spans)})
+        changes["$unset"].pop("checked", None)
+        changes["$unset"].pop("checked_percent", None)
+    return {k: v for k, v in changes.items() if v}
+
+
 def _store_annotation(db: Session, user_id: int, original: str, translated: Optional[str], ner_tags: list,
-                      src: str, tgt: str, source_name: Optional[str] = None, mongo_text: bool = True):
+                      src: str, tgt: str, source_name: Optional[str] = None, mongo_text: bool = True, layout: Optional[dict] = None):
     """Write the SQL row and its Mongo NER doc so that both exist or neither does."""
     row = AnnotationDB(
         user_id=user_id, original_text=original, translated_text=translated,
@@ -1985,6 +2042,8 @@ def _store_annotation(db: Session, user_id: int, original: str, translated: Opti
     mongo_doc = {"annotation_id": row.id, "user_id": user_id, "ner_tags": ner_tags}
     if mongo_text:
         mongo_doc["original_text"] = original
+    if layout:
+        mongo_doc["layout_json"] = json.dumps(layout, separators=(",", ":"))
     try:
         ner_collection.insert_one(mongo_doc)
     except PyMongoError as e:
@@ -2005,7 +2064,7 @@ def _mongo_docs(ids: List[int]) -> dict:
     if not ids:
         return {}
     try:
-        return {d["annotation_id"]: d for d in ner_collection.find({"annotation_id": {"$in": ids}})}
+        return {d["annotation_id"]: d for d in ner_collection.find({"annotation_id": {"$in": ids}}, HEAVY_FIELDS)}
     except PyMongoError as e:
         logger.error(f"MongoDB read failed: {e}")
         raise HTTPException(status_code=503, detail="NER store unavailable.")
@@ -2304,7 +2363,31 @@ def get_annotation(
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="Annotation not found")
-    return _build_response(row, ner_collection.find_one({"annotation_id": annotation_id}))
+    return _build_response(row, ner_collection.find_one({"annotation_id": annotation_id}, HEAVY_FIELDS))
+
+@app.get("/api/annotations/{annotation_id}/structure")
+def get_annotation_structure(
+    annotation_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserDB = Depends(require_permission("annotations.view")),
+):
+    """The layout of a saved document (pages of a PDF, cells of a spreadsheet; null for typed text and older entries) and the
+    ranges the person marked as checked. The text and the entities come from GET /api/annotations/{id}."""
+    row = db.query(AnnotationDB).filter(AnnotationDB.id == annotation_id, AnnotationDB.user_id == current_user.id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Annotation not found")
+    try:
+        doc = ner_collection.find_one({"annotation_id": annotation_id}, {"layout_json": 1, "checked": 1, "checked_percent": 1})
+    except PyMongoError as e:
+        logger.error(f"MongoDB read failed ({type(e).__name__})")
+        raise HTTPException(status_code=503, detail="NER store unavailable.")
+    layout = None
+    if doc and doc.get("layout_json"):
+        try:
+            layout = json.loads(doc["layout_json"])
+        except ValueError:
+            logger.warning(f"Annotation {annotation_id}: unreadable layout ignored")
+    return {"layout": layout, "checked": (doc or {}).get("checked") or [], "checked_percent": (doc or {}).get("checked_percent")}
 
 @app.put("/api/annotations/{annotation_id}", response_model=AnnotationResponse)
 def update_annotation(
@@ -2319,18 +2402,14 @@ def update_annotation(
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="Annotation not found")
-    new_tags = _parse_ner_tags(update.ner_tags) if update.ner_tags is not None else None
+    changes = _mongo_changes(row, update)                # validates before anything changes
     if update.original_text   is not None: row.original_text   = update.original_text
     if update.translated_text is not None: row.translated_text = update.translated_text
     if update.source_lang     is not None: row.source_lang     = update.source_lang
     if update.target_lang     is not None: row.target_lang     = update.target_lang
-    if new_tags is not None:
+    if changes:
         try:
-            ner_collection.update_one(
-                {"annotation_id": annotation_id},
-                {"$set": {"ner_tags": new_tags}},
-                upsert=True,
-            )
+            ner_collection.update_one({"annotation_id": annotation_id}, changes, upsert=True)
         except PyMongoError as e:
             db.rollback()
             logger.error(f"MongoDB update failed: {e}")
@@ -2461,6 +2540,7 @@ class AnnotationPatch(BaseModel):
     ner_tags:        Optional[str] = None
     source_lang:     Optional[str] = None       # patch_annotation reads these two; without them every edit failed
     target_lang:     Optional[str] = None
+    checked:         Optional[List[List[int]]] = None   # as in PUT: the parts of the text marked as checked
 
 def _build_review_response(row: AnnotationDB, mongo_doc) -> dict:
     tags = mongo_doc["ner_tags"] if mongo_doc and mongo_doc.get("ner_tags") else []
@@ -2476,6 +2556,7 @@ def _build_review_response(row: AnnotationDB, mongo_doc) -> dict:
         "review_notes":   getattr(row, "review_notes", None),
         "reviewed_by":    getattr(row, "reviewed_by", None),
         "reviewed_at":    getattr(row, "reviewed_at", None),
+        "checked_percent": mongo_doc.get("checked_percent") if mongo_doc else None,
     }
 
 @app.get("/api/review")
@@ -2543,18 +2624,14 @@ def patch_annotation(
     ).first()
     if not row:
         raise HTTPException(status_code=404, detail="Annotation not found")
-    new_tags = _parse_ner_tags(update.ner_tags) if update.ner_tags is not None else None
+    changes = _mongo_changes(row, update)                # validates before anything changes
     if update.original_text   is not None: row.original_text   = update.original_text
     if update.translated_text is not None: row.translated_text = update.translated_text
     if update.source_lang     is not None: row.source_lang     = update.source_lang
     if update.target_lang     is not None: row.target_lang     = update.target_lang
-    if new_tags is not None:
+    if changes:
         try:
-            ner_collection.update_one(
-                {"annotation_id": annotation_id},
-                {"$set": {"ner_tags": new_tags}},
-                upsert=True,
-            )
+            ner_collection.update_one({"annotation_id": annotation_id}, changes, upsert=True)
         except PyMongoError as e:
             db.rollback()
             logger.error(f"MongoDB update failed: {e}")
@@ -2792,7 +2869,7 @@ def upload_document(file: UploadFile = File(...), current_user: UserDB = Depends
         if size == 0:
             raise HTTPException(status_code=400, detail="The file is empty.")
         try:
-            text, info = doc_extract.extract_text(tmp_path, name)
+            text, info, layout = doc_extract.extract_with_layout(tmp_path, name)
         except doc_extract.ExtractionError as e:
             raise HTTPException(status_code=400, detail=str(e))
     finally:
@@ -2810,7 +2887,7 @@ def upload_document(file: UploadFile = File(...), current_user: UserDB = Depends
         )
 
     (DOC_DIR / f"{doc_id}.txt").write_text(text, encoding="utf-8")
-    meta = {"user_id": current_user.id, "filename": name, "size": size, "chars": len(text), "info": info}
+    meta = {"user_id": current_user.id, "filename": name, "size": size, "chars": len(text), "info": info, "layout": layout}
     (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
     logger.info(f"Document upload ({size} bytes) -> {len(text)} chars for user {current_user.id}")
     _log_activity(current_user.id, current_user.username, "document.upload", chars=len(text))
@@ -2859,7 +2936,7 @@ async def upload_documents_bulk(
             if size == 0:
                 return None, {"filename": name, "error": "The file is empty."}
             try:
-                text, info = doc_extract.extract_text(tmp_path, name)
+                text, info, layout = doc_extract.extract_with_layout(tmp_path, name)
             except doc_extract.ExtractionError as e:
                 return None, {"filename": name, "error": str(e)}
         finally:
@@ -2870,7 +2947,7 @@ async def upload_documents_bulk(
         if len(text) > MAX_DOC_CHARS:
             return None, {"filename": name, "error": f"Document too large ({len(text):,} chars; max {MAX_DOC_CHARS:,})."}
         (DOC_DIR / f"{doc_id}.txt").write_text(text, encoding="utf-8")
-        meta = {"user_id": user_id, "filename": name, "size": size, "chars": len(text), "info": info}
+        meta = {"user_id": user_id, "filename": name, "size": size, "chars": len(text), "info": info, "layout": layout}
         (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
         logger.info(f"Bulk upload ({size} bytes) -> {len(text)} chars for user {user_id}")
         _log_activity(user_id, username, "document.upload", chars=len(text))
@@ -2915,6 +2992,34 @@ def _translate_doc_chunk(src: str, tgt: str, chunk: str, cancelled) -> tuple:
             logger.error("Chunk could not be translated by any provider")
         return chunk, "failed", None
     return out + (chunk[len(chunk.rstrip()):] or " "), "ok", name
+
+_WORD_CHAR = re.compile(r"\w")
+
+
+def _split_at_breaks(text: str, entities: list, layout: Optional[dict] = None) -> list:
+    """An entity of a document never spans a line break, nor two cells of a spreadsheet. The model reads the document as one
+    stream and sometimes joins the last word of a line with the first word of the next ("Delhi." + line break + "Infosys"), which
+    would also join two lines or rows in the correction editor. Such an entity is cut into its parts; parts without a letter or digit
+    go."""
+    sep = re.compile(r"\n| \| ") if layout and layout.get("kind") == "table" else re.compile(r"\n")
+    out = []
+    for e in entities:
+        s, en = e.get("start"), e.get("end")
+        if not isinstance(s, int) or not isinstance(en, int) or not sep.search(text, s, en):
+            out.append(e)
+            continue
+        pos = s
+        for m in [*sep.finditer(text, s, en), None]:
+            stop = m.start() if m else en
+            piece = text[pos:stop]
+            lead = len(piece) - len(piece.lstrip())
+            ps, pe = pos + lead, pos + len(piece.rstrip())
+            if pe > ps and _WORD_CHAR.search(text, ps, pe):
+                out.append({**e, "start": ps, "end": pe, "word": text[ps:pe]})
+            if m:
+                pos = m.end()
+    return out
+
 
 def _summarize_entities(entities: list) -> list:
     """Unique (word, type) pairs with how often they occur - far more useful than 10,000 repeats."""
@@ -3025,7 +3130,7 @@ def _run_document_job(job_id: str):
                 refresh()
 
             update(stage="Loading entity model")
-            entities = run_ner(text, src, progress=ner_progress, cancelled=cancelled)
+            entities = _split_at_breaks(text, run_ner(text, src, progress=ner_progress, cancelled=cancelled), meta.get("layout"))
             with JOBS_LOCK:
                 counters["ner"] = (1, 1)
 
@@ -3066,7 +3171,7 @@ def _run_document_job(job_id: str):
             row, _ = _store_annotation(
                 db, job["user_id"], text, translated, stored,
                 src, tgt if run_tr_flag else (job.get("target_lang") or "fr"),
-                meta["filename"], mongo_text=False
+                meta["filename"], mongo_text=False, layout=meta.get("layout")
             )
             annotation_id = row.id
         finally:
@@ -3896,6 +4001,18 @@ def _file_paths(f: SharedFileDB) -> tuple:
     return FILE_DIR / f"{f.disk_name}.bin", FILE_DIR / f"{f.disk_name}.txt"
 
 
+def _layout_path(f: SharedFileDB) -> Path:
+    """Where the file's layout (doc_extract) is kept, if it has one; files uploaded before layouts existed have none."""
+    return FILE_DIR / f"{f.disk_name}.layout"
+
+
+def _read_layout(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    except (OSError, ValueError):
+        return None
+
+
 def clean_file_dir() -> dict:
     """At startup: delete uploads that never finished (older than an hour). Files without a database row are only reported: if the server is
     pointed at another database by mistake, deleting them would destroy real files."""
@@ -4040,7 +4157,8 @@ def analyze_shared_file(file_id: int, req: SharedAnalyzeRequest, db: Session = D
         (DOC_DIR / f"{doc_id}.txt").write_text(text_path.read_text(encoding="utf-8"), encoding="utf-8")
     except OSError:
         raise HTTPException(status_code=410, detail="The stored file is missing. Please contact the administrator.")
-    meta = {"user_id": current_user.id, "filename": f.original_name, "size": f.size_bytes, "chars": f.chars, "info": {}, "shared_file_id": f.id}
+    meta = {"user_id": current_user.id, "filename": f.original_name, "size": f.size_bytes, "chars": f.chars, "info": {}, "shared_file_id": f.id,
+            "layout": _read_layout(_layout_path(f))}
     (DOC_DIR / f"{doc_id}.json").write_text(json.dumps(meta), encoding="utf-8")
     try:
         started = _start_document_job(current_user, doc_id, meta,
@@ -4121,8 +4239,9 @@ def admin_upload_file(file: UploadFile = File(...), title: str = Form(""), descr
                 out.write(buf)
         if size == 0:
             raise HTTPException(status_code=400, detail="The file is empty.")
+        layout = None
         try:
-            text, _info = doc_extract.extract_text(upload, name)
+            text, _info, layout = doc_extract.extract_with_layout(upload, name)
         except doc_extract.ExtractionError:
             text = ""
         text_bytes = len(text.encode("utf-8"))
@@ -4134,6 +4253,8 @@ def admin_upload_file(file: UploadFile = File(...), title: str = Form(""), descr
                                                             "or raise SHARED_FILES_MAX_GB on the server.")
             os.replace(upload, original)
             os.replace(part, text_file)
+            if layout:
+                (FILE_DIR / f"{disk}.layout").write_text(json.dumps(layout, separators=(",", ":")), encoding="utf-8")
             row = SharedFileDB(disk_name=disk, title=(" ".join(title.split()) or Path(name).stem or name)[:120],
                                description=description.strip()[:500] or None, original_name=name, size_bytes=size,
                                text_bytes=text_bytes, chars=len(text), has_text=bool(text.strip()), uploaded_by=admin.username,
@@ -4144,7 +4265,7 @@ def admin_upload_file(file: UploadFile = File(...), title: str = Form(""), descr
     finally:
         if not keep:                                # nothing half-finished stays behind
             db.rollback()
-            for p in (upload, original, text_file, FILE_DIR / f"{disk}.txt.part"):
+            for p in (upload, original, text_file, FILE_DIR / f"{disk}.txt.part", FILE_DIR / f"{disk}.layout"):
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
@@ -4200,7 +4321,7 @@ def admin_update_file(file_id: int, body: FileUpdate, db: Session = Depends(get_
 def admin_delete_file(file_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
     """Delete the file and every share of it. Results that users already saved from it stay in their history."""
     f = _find_file(db, file_id)
-    paths = _file_paths(f)
+    paths = (*_file_paths(f), _layout_path(f))
     share_ids = [r[0] for r in db.query(FileShareDB.id).filter(FileShareDB.file_id == file_id)]
     affected = {r[0] for r in db.query(FileShareRecipientDB.user_id).filter(FileShareRecipientDB.share_id.in_(share_ids))} if share_ids else set()
     if share_ids:
@@ -5643,6 +5764,11 @@ def admin_list_annotations(
     rows = q.order_by(AnnotationDB.id.desc()).offset((page - 1) * limit).limit(limit).all()
     uids = list({r.user_id for r in rows if r.user_id is not None})
     users = {u.id: u.username for u in db.query(UserDB).filter(UserDB.id.in_(uids)).all()} if uids else {}
+    try:
+        progress = {d["annotation_id"]: d.get("checked_percent") for d in
+                    ner_collection.find({"annotation_id": {"$in": [r.id for r in rows]}}, {"annotation_id": 1, "checked_percent": 1})}
+    except PyMongoError:
+        progress = {}                               # the list still works without the progress
     items = []
     for r in rows:
         # A short preview only. Opening the full text is a separate, logged action (admin_open_annotation).
@@ -5652,6 +5778,7 @@ def admin_list_annotations(
             "translated_text": (r.translated_text or "")[:ADMIN_PREVIEW_CHARS] or None,
             "source_lang": r.source_lang or "en", "target_lang": r.target_lang or "fr",
             "review_status": r.review_status or "pending",
+            "checked_percent": progress.get(r.id),
         })
     return {"items": items, "total": count, "page": page, "pages": max(1, (count + limit - 1) // limit)}
 

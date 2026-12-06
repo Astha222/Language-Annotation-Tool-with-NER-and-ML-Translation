@@ -11,7 +11,9 @@ import { exportPdf } from '../utils/pdfExport';
 import { entitiesToText } from '../utils/entities';
 import { makeSheet } from '../utils/xlsxSafe';
 import EntityEditor from '../components/EntityEditor';
+import DocumentEditor from '../components/DocumentEditor';
 import { EditEntity, allPlaced } from '../utils/entityEdit';
+import { isSpreadsheetName } from '../utils/docSegments';
 
 import { BACKEND_URL } from '../config';
 
@@ -118,6 +120,15 @@ export default function HomeScreen() {
   const canEdit = can('annotations.edit');
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
+  // An analysed document can be checked and corrected piece by piece (line / sentence, row / column) in DocumentEditor
+  const [docEditing, setDocEditing]             = useState(false);
+  const [docDirty, setDocDirty]                 = useState(false);
+  const closeDocEditor = () => {
+    if (docDirty && Platform.OS === 'web' && typeof window !== 'undefined'
+      && !window.confirm('Your corrections are not saved. Close the editor anyway?')) return;
+    setDocEditing(false); setDocDirty(false);
+  };
+
   const [inputText, setInputText]               = useState('');
   const [sourceLang, setSourceLang]             = useState('auto');
   const [targetLang, setTargetLang]             = useState('fr');
@@ -190,7 +201,7 @@ export default function HomeScreen() {
   const resetResults = () => {
     setNerResults([]); setTranslationResult(''); setDetectedLang(''); setSaved(false); setSavedId(null);
     setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote('');
-    setNerRan(false); setTransRan(false); setEditorSeed(null);
+    setNerRan(false); setTransRan(false); setEditorSeed(null); setDocEditing(false); setDocDirty(false);
   };
 
   const handleTextChange = (text: string) => {
@@ -344,6 +355,7 @@ export default function HomeScreen() {
     setDetectedLang(res.source_lang);
     setSavedId(res.annotation_id); setSaved(true);
     setJobWarnings(j.warnings || []);
+    setDocEditing(false); setDocDirty(false);
 
     if (mode === 'ner' || mode === 'both') {
       setNerResults(res.entities || []);
@@ -521,6 +533,12 @@ export default function HomeScreen() {
     }
     setNerResults(entities);
     setSaved(true);
+  };
+
+  // Tag Line / Row / Cell in the document editor: the model on that piece only, in the document's language.
+  const tagPiece = async (piece: string, lang: string): Promise<any[]> => {
+    const res = await axios.post(`${BACKEND_URL}/api/ner`, { text: piece, lang: lang || 'auto' }, authHeaders());
+    return res.data.entities || [];
   };
 
   // Tag Sentence: run the model again on one sentence only.
@@ -1131,6 +1149,32 @@ export default function HomeScreen() {
             </View>
           ) : null}
 
+          {/* An analysed document: check and correct it piece by piece (the summary below stays one click away) */}
+          {doc && savedId !== null && nerRan && !nerLoading && !bothLoading ? (
+            docEditing ? (
+              <View style={styles.resultBlock}>
+                <View style={styles.resultBlockHeader}>
+                  <Text style={styles.resultBlockTitle}>{`Check and correct: ${doc.filename}`}</Text>
+                </View>
+                <DocumentEditor
+                  annotationId={savedId}
+                  token={token}
+                  editable={canEdit}
+                  readOnlyNote="Correcting entities needs the permission to edit your own annotations. Ask the admin for it."
+                  onTagSentence={canNer ? tagPiece : undefined}
+                  onDirtyChange={setDocDirty}
+                  onClose={closeDocEditor}
+                />
+              </View>
+            ) : (
+              <TouchableOpacity style={styles.docCheckBtn} onPress={() => setDocEditing(true)}>
+                <Text style={styles.docCheckBtnText}>
+                  {isSpreadsheetName(doc.filename) ? 'Check and correct row by row / column by column' : 'Check and correct line by line / sentence by sentence'}
+                </Text>
+              </TouchableOpacity>
+            )
+          ) : null}
+
           {/* NER Results: typed text opens in the correction editor, a document shows its entity summary */}
           {editorSeed && !doc && !nerLoading && !bothLoading ? (
             <View style={styles.resultBlock}>
@@ -1148,7 +1192,7 @@ export default function HomeScreen() {
                 onChange={setNerResults}
               />
             </View>
-          ) : nerResults.length > 0 ? (
+          ) : docEditing ? null : nerResults.length > 0 ? (
             <View style={styles.resultBlock}>
               <View style={styles.resultBlockHeader}>
                 <Text style={styles.resultBlockTitle}>Named Entities</Text>
@@ -1558,6 +1602,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: 8,
   },
+  docCheckBtn: {
+    backgroundColor: '#7c3aed', borderRadius: 10, paddingVertical: 12, paddingHorizontal: 16, alignItems: 'center', marginBottom: 14,
+  },
+  docCheckBtnText: { color: '#fff', fontWeight: '700', fontSize: 14 },
   resultBlockTitle: {
     fontSize: 10,
     fontWeight: '700',

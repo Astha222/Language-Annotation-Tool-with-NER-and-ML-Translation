@@ -14,7 +14,7 @@ import re
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 SUPPORTED_EXTENSIONS = (
     ".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".odt", ".ods", ".odp",
@@ -143,6 +143,77 @@ def _reflow(text: str) -> str:
 # ── extractors ───────────────────────────────────────────────────────────
 
 LAYOUT_MAX_PAGES = 300        # layout mode is slower; very long PDFs use the plain mode
+MAX_LAYOUT_CELLS = 200_000    # cell places kept for a spreadsheet (row / column correction); larger sheets get line mode only
+
+# ── document structure ("layout") ────────────────────────────────────────
+# Besides the text, PDFs and spreadsheets report where things are in that text, so a person can correct the entities
+# page by page / line by line, or row by row / column by column:
+#   {"kind": "pages", "pages": [[page_no, start], ...]}                        PDF: where each page with text starts
+#   {"kind": "table", "sheets": [name or None, ...], "cells": [[start, end, sheet, row, col], ...]}
+#                                                                              spreadsheet: every non-empty cell
+# Offsets are character positions in the final text; row and col are 1-based as in the spreadsheet.
+
+_WS = re.compile(r"\s+")
+
+
+def _cell(value) -> str:
+    """One spreadsheet cell as one line of text: line breaks and runs of spaces inside the cell become one space."""
+    return _WS.sub(" ", str(value).replace("\x00", "")).strip()
+
+
+class _Table:
+    """Builds a spreadsheet's text (one line per row, cells joined by " | ") and remembers where every cell is."""
+
+    def __init__(self):
+        self.lines, self.pos, self.cells, self.sheets, self.rows = [], 0, [], [], 0
+
+    def _line(self, line: str) -> int:
+        if self.lines:
+            self.pos += 1                                       # the line break before this line
+        start = self.pos
+        self.lines.append(line)
+        self.pos += len(line)
+        return start
+
+    def sheet(self, name: str):
+        self.sheets.append(name)
+        self._line(f"[Sheet: {name}]")
+
+    def row(self, row_no: int, values):
+        cells = [(col, _cell(v)) for col, v in enumerate(values, 1) if v is not None]
+        cells = [(col, t) for col, t in cells if t]
+        if not cells:
+            return
+        pos = self._line(" | ".join(t for _, t in cells))
+        sheet = max(0, len(self.sheets) - 1)
+        for col, t in cells:
+            self.cells.append([pos, pos + len(t), sheet, row_no, col])
+            pos += len(t) + 3                                   # " | "
+        self.rows += 1
+
+    def result(self):
+        layout = None
+        if self.cells and len(self.cells) <= MAX_LAYOUT_CELLS:
+            layout = {"kind": "table", "sheets": self.sheets or [None], "cells": self.cells}
+        return "\n".join(self.lines), layout
+
+
+def _remap(layout: dict, old: str, new: str):
+    """Move the offsets of a layout from `old` to `new`, where `new` is `old` after _tidy (which only removes or
+    replaces white space and NUL). Every place starts and ends at a visible character, so the n-th visible character
+    of the old text is the n-th of the new one. None if that does not hold."""
+    def visible(s):
+        return [i for i, ch in enumerate(s) if not ch.isspace() and ch != "\x00"]
+    a, b = visible(old), visible(new)
+    if len(a) != len(b):
+        return None
+    rank = {pos: n for n, pos in enumerate(a)}
+    try:
+        if layout["kind"] == "pages":
+            return {"kind": "pages", "pages": [[no, b[rank[start]]] for no, start in layout["pages"]]}
+        return {**layout, "cells": [[b[rank[s]], b[rank[e - 1]] + 1, sh, r, c] for s, e, sh, r, c in layout["cells"]]}
+    except KeyError:
+        return None
 
 
 def _page_text(page, use_layout: bool) -> str:
@@ -187,19 +258,23 @@ def _pdf(path: Path) -> Tuple[str, Dict]:
     except PdfReadError as e:
         raise ExtractionError(f"This PDF could not be read ({_clean(e, path)}).")
     pages = [_reflow(p) for p in pages]
-    text = ""
-    for p in (p for p in pages if p):
+    text, starts = "", []
+    for no, p in enumerate(pages, 1):
+        if not p:
+            continue
         if text and not text.endswith(_TERMINAL) and p[:1].islower():
-            text += " " + p                                    # sentence continues on the next page
-        else:
-            text += ("\n" if text else "") + p
+            text += " "                                        # sentence continues on the next page
+        elif text:
+            text += "\n"
+        starts.append([no, len(text)])
+        text += p
     if not text.strip():
         raise ExtractionError(
             "No selectable text was found in this PDF. It is probably a scan (images); "
             "OCR is not supported - upload a text-based PDF or a Word/text version."
         )
     empty = sum(1 for p in pages if not p)
-    return text, {"pages": len(pages), "empty_pages": empty}
+    return text, {"pages": len(pages), "empty_pages": empty, "_layout": {"kind": "pages", "pages": starts}}
 
 
 def _docx(path: Path) -> Tuple[str, Dict]:
@@ -240,18 +315,16 @@ def _xlsx(path: Path) -> Tuple[str, Dict]:
         wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
     except Exception as e:
         raise ExtractionError(f"This spreadsheet could not be read ({_clean(e, path)}).")
-    out, rows_total = [], 0
+    table = _Table()
     try:
         for ws in wb.worksheets:
-            out.append(f"[Sheet: {ws.title}]")
-            for row in ws.iter_rows(values_only=True):
-                cells = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
-                if cells:
-                    out.append(" | ".join(cells))
-                    rows_total += 1
+            table.sheet(_cell(ws.title))
+            for row_no, row in enumerate(ws.iter_rows(min_row=1, min_col=1, values_only=True), 1):
+                table.row(row_no, row)
     finally:
         wb.close()
-    return "\n".join(out), {"sheets": len(wb.sheetnames), "rows": rows_total}
+    text, layout = table.result()
+    return text, {"sheets": len(wb.sheetnames), "rows": table.rows, "_layout": layout}
 
 
 def _pptx(path: Path) -> Tuple[str, Dict]:
@@ -306,14 +379,11 @@ def _delimited(path: Path) -> Tuple[str, Dict]:
         dialect = csv.Sniffer().sniff(raw[:4096], delimiters=",;\t|") if delim is None else csv.excel_tab
     except csv.Error:
         dialect = csv.excel
-    rows = 0
-    out = []
-    for row in csv.reader(io.StringIO(raw), dialect):
-        cells = [c.strip() for c in row if c.strip()]
-        if cells:
-            out.append(" | ".join(cells))
-            rows += 1
-    return "\n".join(out), {"rows": rows}
+    table = _Table()
+    for row_no, row in enumerate(csv.reader(io.StringIO(raw), dialect), 1):
+        table.row(row_no, row)
+    text, layout = table.result()
+    return text, {"rows": table.rows, "_layout": layout}
 
 
 def _plain(path: Path) -> Tuple[str, Dict]:
@@ -359,6 +429,13 @@ def check_supported(original_name: str) -> str:
 
 def extract_text(path: Path, original_name: str) -> Tuple[str, Dict]:
     """Return (text, info) for the file, or raise ExtractionError with a user-facing message."""
+    text, info, _ = extract_with_layout(path, original_name)
+    return text, info
+
+
+def extract_with_layout(path: Path, original_name: str) -> Tuple[str, Dict, Optional[Dict]]:
+    """(text, info, layout): layout says where the pages (PDF) or cells (spreadsheets) are in the text, or None.
+    Raises ExtractionError with a user-facing message."""
     fn = _EXTRACTORS[check_supported(original_name)]
     try:
         text, info = fn(path)
@@ -368,7 +445,11 @@ def extract_text(path: Path, original_name: str) -> Tuple[str, Dict]:
         raise ExtractionError("This file is too large to process.")
     except Exception as e:                                       # corrupt/unexpected files
         raise ExtractionError(f"This file could not be read ({type(e).__name__}: {_clean(e, path)}).")
-    text = _tidy(text)
+    layout = info.pop("_layout", None)
+    tidy = _tidy(text)
+    if layout and tidy != text:
+        layout = _remap(layout, text, tidy)
+    text = tidy
     if not text:
         raise ExtractionError("No text was found in this file.")
-    return text, info
+    return text, info, layout
