@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator, ScrollView } from 'react-native';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
@@ -15,6 +15,10 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  // normal: works at once (with a daily limit) | rented: waits; a rental request goes to the administrator
+  const [accountType, setAccountType] = useState<'normal' | 'rented'>('normal');
+  const [rentalDays, setRentalDays] = useState(30);
+  const [rentalNote, setRentalNote] = useState('');
   const { login } = useAuth();
 
   const handleRegister = async () => {
@@ -35,7 +39,10 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
     setError('');
     try {
       // Register
-      await axios.post(`${BACKEND_URL}/api/auth/register`, { username: username.trim(), email: email.trim(), password });
+      await axios.post(`${BACKEND_URL}/api/auth/register`, {
+        username: username.trim(), email: email.trim(), password, account_type: accountType,
+        ...(accountType === 'rented' ? { rental_days: rentalDays, rental_note: rentalNote.trim() || null } : {}),
+      });
       
       // Auto-login
       const loginRes = await axios.post(`${BACKEND_URL}/api/auth/login`, { username: username.trim(), password });
@@ -55,7 +62,7 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
   };
 
   return (
-    <View style={styles.container}>
+    <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
       <View style={styles.header}>
         <View style={styles.logoBox}><Text style={styles.logoText}>LAT</Text></View>
         <Text style={styles.headerTitle}>Language Annotation Tool</Text>
@@ -101,9 +108,39 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
           secureTextEntry
         />
         
+        <Text style={styles.typeLabel}>Account type</Text>
+        <View style={styles.typeRow}>
+          {([
+            ['normal', 'Normal account', 'Works right away, with a daily usage limit'],
+            ['rented', 'Rented ID', 'The administrator approves it and sets days and limits'],
+          ] as const).map(([key, title, sub]) => (
+            <TouchableOpacity key={key} style={[styles.typeCard, accountType === key && styles.typeCardOn]} onPress={() => setAccountType(key)}>
+              <Text style={[styles.typeTitle, accountType === key && styles.typeTitleOn]}>{title}</Text>
+              <Text style={styles.typeSub}>{sub}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+        {accountType === 'rented' ? (
+          <View style={{ marginBottom: 12 }}>
+            <Text style={styles.typeLabel}>Days you need</Text>
+            <View style={styles.dayRow}>
+              {[7, 15, 30, 90].map((d) => (
+                <TouchableOpacity key={d} style={[styles.dayChip, rentalDays === d && styles.dayChipOn]} onPress={() => setRentalDays(d)}>
+                  <Text style={[styles.dayText, rentalDays === d && styles.dayTextOn]}>{d} days</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <TextInput style={styles.input} placeholder="Note for the administrator (optional)" placeholderTextColor="#a78bfa"
+              value={rentalNote} onChangeText={setRentalNote} maxLength={500} />
+          </View>
+        ) : null}
+
         <Text style={{ fontSize: 12, color: '#6b5f8d', marginBottom: 12, lineHeight: 17 }}>
-          The administrator must approve your account before you can use any feature. The administrator can see your account details,
-          your activity (which features you use and when, text length, languages) and the work you save. By registering you agree to this.
+          {accountType === 'normal'
+            ? 'You can use the tool as soon as you register, up to a daily limit. The administrator can give you tasks, change what your account can do or disable it. '
+            : 'Your account waits until the administrator approves your rented ID. Until then you can only see its status in My Access. '}
+          The administrator can see your account details, your activity (which features you use and when, text length, languages) and the work you save.
+          By registering you agree to this.
         </Text>
 
         <TouchableOpacity style={styles.button} onPress={handleRegister} disabled={loading}>
@@ -118,17 +155,30 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
           <Text style={styles.linkText}>Already have an account? Login</Text>
         </TouchableOpacity>
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flex: 1,
+    flexGrow: 1,
     backgroundColor: '#F3F2FF',
     justifyContent: 'center',
     alignItems: 'center',
+    paddingVertical: 24,
   },
+  typeLabel: { fontSize: 12, fontWeight: '700', color: '#6d28d9', marginBottom: 6 },
+  typeRow: { flexDirection: 'row', gap: 8, marginBottom: 12 },
+  typeCard: { flex: 1, borderWidth: 1.5, borderColor: '#EDE9FE', borderRadius: 12, padding: 10, backgroundColor: '#F8F7FF' },
+  typeCardOn: { borderColor: '#7c3aed', backgroundColor: '#F3E8FF' },
+  typeTitle: { fontSize: 13, fontWeight: '800', color: '#4c1d95', marginBottom: 2 },
+  typeTitleOn: { color: '#6d28d9' },
+  typeSub: { fontSize: 11, color: '#6b5f8d', lineHeight: 15 },
+  dayRow: { flexDirection: 'row', gap: 6, marginBottom: 10, flexWrap: 'wrap' },
+  dayChip: { borderWidth: 1.5, borderColor: '#EDE9FE', borderRadius: 16, paddingHorizontal: 10, paddingVertical: 5 },
+  dayChipOn: { backgroundColor: '#7c3aed', borderColor: '#7c3aed' },
+  dayText: { fontSize: 12, fontWeight: '600', color: '#6d28d9' },
+  dayTextOn: { color: '#fff' },
   header: {
     alignItems: 'center',
     justifyContent: 'center',

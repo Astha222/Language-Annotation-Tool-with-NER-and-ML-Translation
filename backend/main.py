@@ -142,6 +142,10 @@ class UserDB(Base):
     last_login_at       = Column(String(50), nullable=True)     # kept here because old activity rows are deleted
     disabled_reason     = Column(String(300), nullable=True)    # the admin's own note; the user never sees it
     portal_admin        = Column(Boolean, default=False)        # co-admin: the owner gave this account the admin portal (see _is_coadmin)
+    signup_type         = Column(String(10), default="normal")  # what the person chose when registering: normal | rented
+    day_date            = Column(String(10), nullable=True)     # the India-time day that day_analyses / day_chars count (normal accounts)
+    day_analyses        = Column(Integer, default=0)
+    day_chars           = Column(Integer, default=0)
     created_at          = Column(String(50), nullable=True)
     annotations         = relationship("AnnotationDB", back_populates="owner", cascade="all, delete-orphan")
 
@@ -415,6 +419,9 @@ _USER_COLUMN_MIGRATIONS = [
     ("last_login_at",      "VARCHAR(50)"),
     ("disabled_reason",    "VARCHAR(300)"),
     ("portal_admin",       "BOOLEAN DEFAULT FALSE"),
+    ("day_date",           "VARCHAR(10)"),
+    ("day_analyses",       "INTEGER DEFAULT 0"),
+    ("day_chars",          "INTEGER DEFAULT 0"),
     ("created_at",         "VARCHAR(50)"),
 ]
 
@@ -442,11 +449,64 @@ def _add_access_policy_column():
         ).rowcount
     logger.warning(f"Access policies added: {kept} existing account(s) keep their access. Review them in the admin panel.")
 
+def _open_registration() -> tuple:
+    """(policy, extras) a normal account gets when it registers, from OPEN_REGISTRATION_POLICY (default annotator) and
+    OPEN_REGISTRATION_EXTRAS (default upload and export). OPEN_REGISTRATION_POLICY=none brings back approval for every new account.
+    A wrong setting is logged and means no access: never more than the owner chose."""
+    policy = os.getenv("OPEN_REGISTRATION_POLICY", "annotator").strip().lower() or access_policy.NO_ACCESS
+    raw = os.getenv("OPEN_REGISTRATION_EXTRAS", "documents.upload,export.use")
+    extras = [x.strip() for x in raw.split(",") if x.strip()]
+    if policy == access_policy.NO_ACCESS:
+        return access_policy.NO_ACCESS, []
+    try:
+        return policy, access_policy.validate(policy, extras)
+    except ValueError as e:
+        logger.error(f"OPEN_REGISTRATION_POLICY / OPEN_REGISTRATION_EXTRAS are not valid ({e}); new accounts wait for approval.")
+        return access_policy.NO_ACCESS, []
+
+
+def _open_waiting_accounts(db: Session) -> int:
+    """Accounts that registered while every account needed approval become normal accounts, as if they registered now.
+
+    Only accounts that are still waiting, are not rented IDs, never sent a rental request and were never given access by the admin
+    (no admin.access entry): an account the admin set to No access on purpose stays as it is. Not committed here."""
+    policy, extras = _open_registration()
+    if policy == access_policy.NO_ACCESS:
+        return 0
+    asked = {r[0] for r in db.query(RentalRequestDB.user_id).all()}
+    chosen = {r[0] for r in db.query(ActivityLogDB.user_id).filter(ActivityLogDB.action == "admin.access").all()}
+    opened = 0
+    for u in db.query(UserDB).filter(or_(UserDB.access_policy.is_(None), UserDB.access_policy == access_policy.NO_ACCESS)).all():
+        if _is_admin(u) or u.is_rented or u.is_active is False or u.id in asked or u.id in chosen:
+            continue
+        u.access_policy, u.access_extras = policy, access_policy.dump_extras(extras)
+        opened += 1
+    return opened
+
+
+def _add_signup_type_column():
+    """Runs once, when the column is added: older accounts are normal accounts, and the ones still waiting for approval are opened."""
+    if "signup_type" in [c["name"] for c in inspect(engine).get_columns("users")]:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE users ADD COLUMN signup_type VARCHAR(10)"))
+        conn.execute(text("UPDATE users SET signup_type = 'normal'"))
+    db = SessionLocal()
+    try:
+        opened = _open_waiting_accounts(db)
+        db.commit()
+        if opened:
+            logger.warning(f"Normal accounts without approval: {opened} waiting account(s) now have the normal-account access.")
+    finally:
+        db.close()
+
+
 def _add_missing_columns():
     try:
         _migrate_table("annotations", _COLUMN_MIGRATIONS)
         _migrate_table("users", _USER_COLUMN_MIGRATIONS)
         _add_access_policy_column()
+        _add_signup_type_column()
         _migrate_table("jobs", _JOB_COLUMN_MIGRATIONS)
     except Exception as e:
         logger.warning(f"Migration check: {e}")
@@ -927,17 +987,81 @@ def _user_to_out(user: UserDB) -> dict:
         "access_message": ACCESS_MESSAGES.get(_access_state(user)),
         "permissions": sorted(_permissions(user)),
         "can_request_rental": _can_request_rental(user),
+        "signup_type": user.signup_type or "normal",
+        "daily_usage": _daily_usage(user),
         "created_at": user.created_at,
     }
 
 
+_INDIA = timezone(timedelta(hours=5, minutes=30))
+
+
+def _india_today() -> str:
+    return datetime.now(_INDIA).date().isoformat()
+
+
+def _daily_limits() -> tuple:
+    """(analyses, characters) per India-time day for normal accounts; 0 = no limit. NORMAL_DAILY_MAX_ANALYSES / NORMAL_DAILY_MAX_CHARS."""
+    def read(name, default):
+        try:
+            return max(0, int(os.getenv(name, default)))
+        except ValueError:
+            return int(default)
+    return read("NORMAL_DAILY_MAX_ANALYSES", "50"), read("NORMAL_DAILY_MAX_CHARS", "200000")
+
+
+def _has_daily_limit(user: UserDB) -> bool:
+    """Normal accounts: not a rented ID (it has its own limits), not the owner, not a co-admin."""
+    return not user.is_rented and not _can_use_admin_portal(user) and any(_daily_limits())
+
+
+def _daily_usage(user: UserDB) -> dict:
+    max_a, max_c = _daily_limits()
+    today = user.day_date == _india_today()
+    return {"applies": _has_daily_limit(user), "max_analyses": max_a, "max_chars": max_c,
+            "used_analyses": int(user.day_analyses or 0) if today else 0, "used_chars": int(user.day_chars or 0) if today else 0}
+
+
+def _reserve_daily(user: UserDB, analyses: int, chars: int) -> bool:
+    """Take a normal account's daily usage before the work starts; one UPDATE checks and counts, as for rented IDs."""
+    max_a, max_c = _daily_limits()
+    today = _india_today()
+    same_day = func.coalesce(UserDB.day_date, "") == today
+    used_a = case((same_day, func.coalesce(UserDB.day_analyses, 0)), else_=0)
+    used_c = case((same_day, func.coalesce(UserDB.day_chars, 0)), else_=0)
+    conditions = [UserDB.id == user.id, or_(UserDB.is_rented.is_(None), UserDB.is_rented.is_(False))]
+    if max_a:
+        conditions.append(used_a + analyses <= max_a)
+    if max_c:
+        conditions.append(used_c + chars <= max_c)
+    db = SessionLocal()
+    try:
+        taken = db.query(UserDB).filter(*conditions).update(
+            {UserDB.day_date: today, UserDB.day_analyses: used_a + analyses, UserDB.day_chars: used_c + chars}, synchronize_session=False)
+        db.commit()
+        if taken:
+            return True
+        row = db.get(UserDB, user.id)
+        usage = _daily_usage(row) if row else {"used_analyses": 0, "used_chars": 0}
+        if max_a and usage["used_analyses"] + analyses > max_a:
+            what = f"{usage['used_analyses']}/{max_a} analyses used today, this needs {analyses}"
+        else:
+            what = f"{usage['used_chars']:,}/{max_c:,} characters used today, this needs {chars:,}"
+        raise HTTPException(status_code=429, detail=f"Daily limit reached: {what}. It starts again at midnight (India time). "
+                                                    "For more, ask the administrator for a rented ID.")
+    finally:
+        db.close()
+
+
 def _reserve_usage(user: UserDB, analyses: int, chars: int) -> bool:
-    """Take rental usage BEFORE the work starts. Returns True if something was taken (only rented IDs have limits).
+    """Take usage BEFORE the work starts: a rented ID's limits, or a normal account's daily limit. Returns True if something was taken.
 
     Check and increase are one UPDATE statement, so requests sent at the same moment cannot pass the limit together. Whatever does not
     succeed is given back with _refund_usage()."""
-    if not user.is_rented or _is_admin(user):
+    if _is_admin(user):
         return False
+    if not user.is_rented:
+        return _reserve_daily(user, analyses, chars) if _has_daily_limit(user) else False
     used_a = func.coalesce(UserDB.rent_used_analyses, 0)
     used_c = func.coalesce(UserDB.rent_used_chars, 0)
     db = SessionLocal()
@@ -969,10 +1093,17 @@ def _refund_usage(user_id: int, analyses: int, chars: int):
         return
     db = SessionLocal()
     try:
-        db.query(UserDB).filter(UserDB.id == user_id).update({
-            UserDB.rent_used_analyses: case((UserDB.rent_used_analyses > analyses, UserDB.rent_used_analyses - analyses), else_=0),
-            UserDB.rent_used_chars: case((UserDB.rent_used_chars > chars, UserDB.rent_used_chars - chars), else_=0),
-        }, synchronize_session=False)
+        row = db.get(UserDB, user_id)
+        if row is not None and not row.is_rented:          # a normal account's daily count, only if it is still the same day
+            db.query(UserDB).filter(UserDB.id == user_id, UserDB.day_date == _india_today()).update({
+                UserDB.day_analyses: case((UserDB.day_analyses > analyses, UserDB.day_analyses - analyses), else_=0),
+                UserDB.day_chars: case((UserDB.day_chars > chars, UserDB.day_chars - chars), else_=0),
+            }, synchronize_session=False)
+        else:
+            db.query(UserDB).filter(UserDB.id == user_id).update({
+                UserDB.rent_used_analyses: case((UserDB.rent_used_analyses > analyses, UserDB.rent_used_analyses - analyses), else_=0),
+                UserDB.rent_used_chars: case((UserDB.rent_used_chars > chars, UserDB.rent_used_chars - chars), else_=0),
+            }, synchronize_session=False)
         db.commit()
     except Exception as e:
         db.rollback()
@@ -1139,6 +1270,9 @@ class UserRegister(BaseModel):
     username: str
     email: str
     password: str
+    account_type: str = "normal"                # normal: works at once (OPEN_REGISTRATION_POLICY) | rented: waits for the admin
+    rental_days: Optional[int] = None           # rented only: how many days the person asks for (default 30)
+    rental_note: Optional[str] = None           # rented only: a note for the admin
 
 class UserLogin(BaseModel):
     username: str
@@ -1171,6 +1305,8 @@ class UserOut(BaseModel):
     access_extras: List[str] = []
     is_owner: bool = False                      # the one admin (ADMIN_USERNAME)
     portal_admin: bool = False                  # a co-admin: may use the admin portal, given by the owner
+    signup_type: str = "normal"                 # what the person chose when registering: normal | rented
+    daily_usage: Optional[dict] = None          # a normal account's limit and usage today (India time)
     access_state: str = "pending"
     access_message: Optional[str] = None
     permissions: List[str] = []
@@ -1932,6 +2068,14 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     if len(user.password.encode("utf-8")) > 72:
         raise HTTPException(status_code=400, detail="Password is too long (max 72 bytes)")
+    kind = (user.account_type or "normal").strip().lower()
+    if kind not in ("normal", "rented"):
+        raise HTTPException(status_code=400, detail="Choose a normal account or a rented ID.")
+    days = user.rental_days if user.rental_days is not None else 30
+    if kind == "rented" and not 1 <= days <= 3650:
+        raise HTTPException(status_code=400, detail="Duration must be between 1 and 3650 days.")
+    if user.rental_note and len(user.rental_note) > 500:
+        raise HTTPException(status_code=400, detail="The note can have at most 500 characters.")
     existing = db.query(UserDB).filter(
         (func.lower(UserDB.username) == username.lower()) | (func.lower(UserDB.email) == email)
     ).first()
@@ -1945,19 +2089,28 @@ def register_user(user: UserRegister, db: Session = Depends(get_db)):
         is_active       = True,
         is_rented       = False,
         rent_status     = "none",
-        access_policy   = access_policy.NO_ACCESS,             # nothing works until the admin chooses a policy
+        access_policy   = access_policy.NO_ACCESS,             # a rented ID: nothing works until the admin approves it
         access_extras   = "[]",
+        signup_type     = kind,
         created_at      = datetime.now(timezone.utc).isoformat(),
     )
+    if kind == "normal":                                       # a normal account works at once (see _open_registration)
+        policy, extras = _open_registration()
+        new_user.access_policy, new_user.access_extras = policy, access_policy.dump_extras(extras)
     db.add(new_user)
     try:
+        db.flush()
+        if kind == "rented":                                   # the request the admin approves, with days, limits and a policy
+            db.add(RentalRequestDB(user_id=new_user.id, requested_days=days, plan_name=f"{days} Days", offered_amount=0.0,
+                                   note=(user.rental_note or "").strip() or None, status="pending",
+                                   created_at=datetime.now(timezone.utc).isoformat()))
         db.commit()
     except IntegrityError:      # lost a race with a concurrent registration
         db.rollback()
         raise HTTPException(status_code=400, detail="Username or email already registered")
     db.refresh(new_user)
     out = _user_to_out(new_user)
-    _log_activity(out["id"], out["username"], "register")
+    _log_activity(out["id"], out["username"], "register", details=kind)
     return out
 
 @app.post("/api/auth/login", response_model=Token)

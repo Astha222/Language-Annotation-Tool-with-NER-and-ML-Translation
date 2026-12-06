@@ -61,6 +61,7 @@ interface AdminUser {
   created_at: string | null;
   is_owner?: boolean;       // the one admin
   portal_admin?: boolean;   // a co-admin (given by the owner)
+  signup_type?: string;     // normal | rented (what the person chose when registering)
 }
 
 interface RentReq {
@@ -635,7 +636,7 @@ export default function AdminScreen() {
                             {u.role !== 'admin' ? (
                               <View style={[styles.badge, u.access_state === 'pending' ? styles.badgeAmber : styles.badgeViolet]}>
                                 <Text style={[styles.badgeText, u.access_state === 'pending' ? styles.textAmber : styles.textViolet]}>
-                                  {u.access_state === 'pending' ? 'WAITING FOR APPROVAL'
+                                  {u.access_state === 'pending' ? (u.signup_type === 'rented' ? 'RENTED ID REQUESTED' : 'WAITING FOR APPROVAL')
                                     : `${u.access_policy_label}${u.access_extras.length ? ` +${u.access_extras.length}` : ''}`}
                                 </Text>
                               </View>

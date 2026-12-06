@@ -59,7 +59,7 @@ npm install
 npx expo start --web --port 8081
 ```
 
-Open <http://localhost:8081> and log in as the admin (`ADMIN_USERNAME`). Other people can register, but the admin must approve each new account (see [Accounts and access](#accounts-and-access)). API docs: <http://localhost:8000/docs>.
+Open <http://localhost:8081> and log in as the admin (`ADMIN_USERNAME`). Other people can register: a *normal account* works at once (with a daily limit), a *rented ID* waits for the admin's approval (see [Accounts and access](#accounts-and-access)). API docs: <http://localhost:8000/docs>.
 On Windows, `start-project.ps1` starts MongoDB/PostgreSQL checks, the backend and the frontend in one go.
 
 The first translation or entity request downloads its models and can take a few minutes; later requests are fast.
@@ -80,6 +80,8 @@ Everything is set in `backend/.env`; [`backend/.env.example`](backend/.env.examp
 | `POSTGRES_URL`, `MONGO_URL` | Databases |
 | `JWT_SECRET` | Login token secret - generate one: `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL` | **The one and only admin** is the account named by `ADMIN_USERNAME`; if it is empty, nobody is admin. The account is created at startup with `ADMIN_PASSWORD` (8-72 bytes; the email is optional). If the username is already registered, that account becomes admin only when `ADMIN_PASSWORD` is its password; otherwise the server logs an error and changes no role. Once the admin is in place, any other admin becomes a normal user. The admin panel and the API cannot create or promote another admin, and nobody can register the admin's username or email. Changing `ADMIN_PASSWORD` does not change an existing admin's password: change it in *My Access*, or run `python reset_admin_password.py` to set it to `ADMIN_PASSWORD` (Docker: the container reads `.env` only when it is created, so run `docker compose up -d backend` after editing it, then `docker compose exec backend python reset_admin_password.py`). These settings belong to one installation: anyone who clones the repository gets their own database and their own admin, never access to yours |
+| `OPEN_REGISTRATION_POLICY`, `OPEN_REGISTRATION_EXTRAS` | What a *normal account* can do as soon as it registers: a policy (`none`, `viewer`, `ner`, `translate`, `annotator`; default `annotator`) and extras (default `documents.upload,export.use`). `none` makes every new account wait for the admin's approval, as before 6 Dec. A wrong value is logged and means no access |
+| `NORMAL_DAILY_MAX_ANALYSES`, `NORMAL_DAILY_MAX_CHARS` | Daily limit of a normal account per India-time day (default 50 analyses and 200,000 characters; `0` = no limit). Rented IDs have their own limits; the admin and co-admins have none |
 | `LOGIN_MAX_FAILURES`, `LOGIN_MAX_FAILURES_PER_IP`, `LOGIN_WINDOW_SECONDS` | Failed-login limit: after 5 wrong passwords for one username from one address, or 30 from one address, that address waits until 15 minutes have passed since the oldest failure (also with the right password). Counted in the server's memory. Behind a reverse proxy set `FORWARDED_ALLOW_IPS` so the server sees each visitor's address (the deploy files do this) |
 | `TRANSLATION_PROVIDERS` | Which translators to use, in order (default `azure,local`) |
 | `AZURE_TRANSLATOR_KEY`, `AZURE_TRANSLATOR_REGION` | Optional Azure AI Translator |
@@ -93,8 +95,16 @@ Check which translators work from your machine: `cd backend && python check_tran
 
 Every account has only the access the administrator gives it (least privilege). The server checks this on every request; the page only hides what is not allowed.
 
-* **Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` first** (see above). A new account can do nothing until the admin approves it
-  (Admin Panel > Users & IDs > *Waiting for approval* > *Approve...*), so without an admin nobody can use a new installation.
+* **Set `ADMIN_USERNAME` and `ADMIN_PASSWORD` first** (see above).
+* **Two kinds of account**, chosen on the register page:
+  * a **normal account** works at once with `OPEN_REGISTRATION_POLICY` and `OPEN_REGISTRATION_EXTRAS` (default: Annotator with upload and export) and has a
+    **daily limit** (`NORMAL_DAILY_MAX_ANALYSES`, `NORMAL_DAILY_MAX_CHARS`; it starts again at midnight India time; *My Access* shows today's usage). The admin can still
+    give it tasks, see its activity, change its access or disable it;
+  * a **rented ID** waits (Admin Panel shows *Rented ID requested*): registering sends a rental request with the days asked for, and the admin approves it with an end
+    date, limits and a policy (*Rent Requests*).
+  With `OPEN_REGISTRATION_POLICY=none` every new account waits for approval (Admin Panel > Users & IDs > *Waiting for approval* > *Approve...*).
+  **Upgrading:** accounts that were still waiting under the old rule become normal accounts once, at the first start; not those with a rental request, disabled
+  ones, or ones the admin gave access to and then set to No access.
 * **Policies:** *Viewer* (can only see files and work the admin shares), *NER only*, *Translate only* (both can save and see their own results) and *Annotator* (both features, plus editing,
   reviewing and deleting own annotations, and tasks). **Upload and export are off in every policy**; the admin can turn each one on for an account (not for a Viewer).
   *See items shared by the admin* is also an extra for every policy except Viewer, which already has it, and *Download shared files* needs it. Both are off by default.

@@ -10,6 +10,8 @@ export interface AuthUser {
   role?: string;
   is_owner?: boolean;       // the one admin (ADMIN_USERNAME)
   portal_admin?: boolean;   // a co-admin: may use the admin portal
+  signup_type?: 'normal' | 'rented';
+  daily_usage?: { applies: boolean; max_analyses: number; max_chars: number; used_analyses: number; used_chars: number } | null;
   is_active?: boolean;
   is_rented?: boolean;
   rent_status?: string;
