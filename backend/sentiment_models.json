@@ -1,0 +1,377 @@
+{
+  "_about": "Registry of the sentiment models (positive / neutral / negative). 'models' lists what is available, 'routes' says which model each language uses ('*' = every other language). Every model must have exactly the labels negative, neutral, positive. SENTIMENT_MODEL (a name below, a Hugging Face id or a local folder) overrides the routes for every language; SENTIMENT_MODELS_FILE points to your own copy of this file. 'measured' is generated from the saved evaluation runs with python evaluation/eval_sentiment.py --measured <model file tag> (see evaluation/RESULTS.md, 'Sentiment'): score = polar accuracy (positive vs negative, chance 0.50); beta = score >= 0.65 with the 95% CI lower bound >= 0.60 on >= 150 texts, otherwise experimental; no language is 'stable' yet (needs a three-label test set and a native-speaker check). A language that is not listed gets a 'not measured' note in the app.",
+  "models": {
+    "multi-lxyuan": {
+      "source": "lxyuan/distilbert-base-multilingual-cased-sentiments-student",
+      "revision": "cf991100d706c13c0a080c097134c05b7f436c45",
+      "licence": "Apache-2.0",
+      "size": "135 MB (distilbert-base-multilingual-cased)",
+      "trained_on": "tyqiangz/multilingual-sentiments (Amazon/Yelp/IMDB reviews, tweets; en ar de es fr ja zh id hi it ms pt), distilled from a zero-shot mDeBERTa teacher",
+      "measured": {
+        "ar": {
+          "status": "beta",
+          "score": 0.79,
+          "ci95": [
+            0.758,
+            0.821
+          ],
+          "texts": 580,
+          "test": "tweet_sentiment_multilingual tweets",
+          "macro_f1_3_labels": 0.434
+        },
+        "as": {
+          "status": "experimental",
+          "score": 0.615,
+          "ci95": [
+            0.583,
+            0.647
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "bd": {
+          "status": "experimental",
+          "score": 0.514,
+          "ci95": [
+            0.485,
+            0.546
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "bn": {
+          "status": "beta",
+          "score": 0.723,
+          "ci95": [
+            0.696,
+            0.749
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "de": {
+          "status": "beta",
+          "score": 0.753,
+          "ci95": [
+            0.716,
+            0.784
+          ],
+          "texts": 580,
+          "test": "tweet_sentiment_multilingual tweets",
+          "macro_f1_3_labels": 0.411
+        },
+        "en": {
+          "status": "beta",
+          "score": 0.829,
+          "ci95": [
+            0.807,
+            0.851
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "es": {
+          "status": "beta",
+          "score": 0.778,
+          "ci95": [
+            0.743,
+            0.81
+          ],
+          "texts": 580,
+          "test": "tweet_sentiment_multilingual tweets",
+          "macro_f1_3_labels": 0.446
+        },
+        "fr": {
+          "status": "beta",
+          "score": 0.802,
+          "ci95": [
+            0.77,
+            0.833
+          ],
+          "texts": 580,
+          "test": "tweet_sentiment_multilingual tweets",
+          "macro_f1_3_labels": 0.443
+        },
+        "gu": {
+          "status": "beta",
+          "score": 0.743,
+          "ci95": [
+            0.718,
+            0.77
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "hi": {
+          "status": "beta",
+          "score": 0.676,
+          "ci95": [
+            0.649,
+            0.702
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "it": {
+          "status": "beta",
+          "score": 0.671,
+          "ci95": [
+            0.63,
+            0.707
+          ],
+          "texts": 580,
+          "test": "tweet_sentiment_multilingual tweets",
+          "macro_f1_3_labels": 0.36
+        },
+        "kn": {
+          "status": "beta",
+          "score": 0.697,
+          "ci95": [
+            0.668,
+            0.725
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "ml": {
+          "status": "beta",
+          "score": 0.685,
+          "ci95": [
+            0.655,
+            0.716
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "mr": {
+          "status": "beta",
+          "score": 0.716,
+          "ci95": [
+            0.687,
+            0.744
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "or": {
+          "status": "experimental",
+          "score": 0.492,
+          "ci95": [
+            0.463,
+            0.524
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "pa": {
+          "status": "beta",
+          "score": 0.679,
+          "ci95": [
+            0.65,
+            0.705
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "pt": {
+          "status": "beta",
+          "score": 0.679,
+          "ci95": [
+            0.639,
+            0.718
+          ],
+          "texts": 580,
+          "test": "tweet_sentiment_multilingual tweets",
+          "macro_f1_3_labels": 0.387
+        },
+        "ta": {
+          "status": "experimental",
+          "score": 0.646,
+          "ci95": [
+            0.617,
+            0.674
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "te": {
+          "status": "experimental",
+          "score": 0.559,
+          "ci95": [
+            0.529,
+            0.592
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        },
+        "ur": {
+          "status": "beta",
+          "score": 0.728,
+          "ci95": [
+            0.699,
+            0.757
+          ],
+          "texts": 998,
+          "test": "IndicSentiment reviews"
+        }
+      },
+      "evidence": "Polar accuracy (positive vs negative, chance 0.50) on IndicSentiment reviews, 998 per language: en 0.83, ur 0.73, gu 0.74, bn 0.72, mr 0.72, kn 0.70, ml 0.69, pa 0.68, hi 0.68, ta 0.65, as 0.62, te 0.56, bd 0.51, or 0.49. Tweets (cardiffnlp): polar 0.67-0.84, but three-label macro-F1 only 0.36-0.47 because it almost never answers neutral (1-5% of answers; 33% of the tweets are neutral). evaluation/RESULTS.md, Sentiment.",
+      "note": "Default for every language except English (decision 2026-12-07)."
+    },
+    "multi-clapai": {
+      "source": "clapAI/modernBERT-base-multilingual-sentiment",
+      "revision": "baa7f26fee4eca5aec35538caa5fdda7b86d83c6",
+      "licence": "Apache-2.0",
+      "size": "150 MB (ModernBERT-base; needs transformers >= 4.48)",
+      "trained_on": "clapAI/MultiLingualSentiment (reviews, tweets, news; 16 languages incl. hi, ru, ko, tr, vi)",
+      "measured": {
+        "as": {
+          "status": "experimental",
+          "score": 0.5,
+          "ci95": [
+            0.42,
+            0.573
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "bd": {
+          "status": "experimental",
+          "score": 0.507,
+          "ci95": [
+            0.427,
+            0.587
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "bn": {
+          "status": "experimental",
+          "score": 0.513,
+          "ci95": [
+            0.45,
+            0.57
+          ],
+          "texts": 300,
+          "test": "IndicSentiment reviews"
+        },
+        "en": {
+          "status": "beta",
+          "score": 0.927,
+          "ci95": [
+            0.9,
+            0.953
+          ],
+          "texts": 300,
+          "test": "IndicSentiment reviews"
+        },
+        "gu": {
+          "status": "experimental",
+          "score": 0.527,
+          "ci95": [
+            0.453,
+            0.6
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "hi": {
+          "status": "experimental",
+          "score": 0.613,
+          "ci95": [
+            0.557,
+            0.67
+          ],
+          "texts": 300,
+          "test": "IndicSentiment reviews"
+        },
+        "kn": {
+          "status": "experimental",
+          "score": 0.527,
+          "ci95": [
+            0.453,
+            0.607
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "ml": {
+          "status": "experimental",
+          "score": 0.527,
+          "ci95": [
+            0.447,
+            0.6
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "mr": {
+          "status": "experimental",
+          "score": 0.53,
+          "ci95": [
+            0.477,
+            0.587
+          ],
+          "texts": 300,
+          "test": "IndicSentiment reviews"
+        },
+        "or": {
+          "status": "experimental",
+          "score": 0.513,
+          "ci95": [
+            0.44,
+            0.593
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "pa": {
+          "status": "experimental",
+          "score": 0.513,
+          "ci95": [
+            0.433,
+            0.593
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "ta": {
+          "status": "experimental",
+          "score": 0.5,
+          "ci95": [
+            0.42,
+            0.58
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "te": {
+          "status": "experimental",
+          "score": 0.5,
+          "ci95": [
+            0.427,
+            0.58
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        },
+        "ur": {
+          "status": "experimental",
+          "score": 0.46,
+          "ci95": [
+            0.387,
+            0.54
+          ],
+          "texts": 150,
+          "test": "IndicSentiment reviews"
+        }
+      },
+      "evidence": "English reviews (IndicSentiment English source, first 300): polar 0.93 (lxyuan 0.83, paired bootstrap +0.10, 95% CI +0.06..+0.14). Indian languages: chance level (0.46-0.53) except Hindi 0.61, where 66% of answers are neutral. Its training data contains 88-100% of the cardiffnlp tweet test set, so its tweet scores (0.60-0.87) are not evidence. 3-6x slower than lxyuan on CPU.",
+      "note": "Decision 2026-12-07 (owner): English only, because it is the best measured English model; every other language uses multi-lxyuan."
+    }
+  },
+  "routes": {
+    "en": "multi-clapai",
+    "*": "multi-lxyuan"
+  }
+}

@@ -28,6 +28,7 @@ const PRESET_DAYS = [7, 15, 30, 90];
 const PERMISSION_LABELS: Record<string, string> = {
   'ner.run': 'Find entities (NER)',
   'translate.run': 'Translate text',
+  'sentiment.run': 'Find sentiment (positive / neutral / negative)',
   'annotations.view': 'See your annotations',
   'annotations.save': 'Save annotations',
   'annotations.edit': 'Edit, review and delete your annotations',

@@ -14,6 +14,7 @@ from typing import Iterable, List, Optional, Tuple
 PERMISSIONS = {
     "ner.run":          "Find entities (NER)",
     "translate.run":    "Translate text",
+    "sentiment.run":    "Find sentiment (positive / neutral / negative)",
     "annotations.view": "See own annotations",
     "annotations.save": "Save own annotations",
     "annotations.edit": "Edit, review and delete own annotations",
@@ -34,7 +35,7 @@ POLICIES = {
     "viewer":    ("Viewer", ("shared.view",)),
     "ner":       ("NER only", ("ner.run", "annotations.view", "annotations.save")),
     "translate": ("Translate only", ("translate.run", "annotations.view", "annotations.save")),
-    "annotator": ("Annotator", ("ner.run", "translate.run", "annotations.view", "annotations.save", "annotations.edit", "tasks.work")),
+    "annotator": ("Annotator", ("ner.run", "translate.run", "sentiment.run", "annotations.view", "annotations.save", "annotations.edit", "tasks.work")),
 }
 EXTRAS = ("documents.upload", "export.use", "shared.view", "files.download", "tasks.work")
 

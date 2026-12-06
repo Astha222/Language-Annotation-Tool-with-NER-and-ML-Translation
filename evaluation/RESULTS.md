@@ -697,6 +697,28 @@ The other 23 directions had no escape text in their outputs (920 segments). For 
 **Not fixed, older:** the numbers of the `<ID1>`, `<ID2>`, ... placeholders (numbers, links, e-mail addresses) come from iterating over a Python `set`, so they change between program starts. The same text can therefore give a different model input, and possibly a slightly different translation, after a restart. The effect on quality was not measured. Both limits for a segment were always run in the same process. The before/after runs above used different processes, so part of their score difference can come from this; the escape-text counts do not depend on it.
 
 
+### Sentiment: lxyuan vs clapAI (2026-12-07; `evaluation/eval_sentiment.py`, laptop CPU)
+
+Candidates (both Apache-2.0, pinned): `lxyuan/distilbert-base-multilingual-cased-sentiments-student` (cf99110) and `clapAI/modernBERT-base-multilingual-sentiment` (baa7f26).
+Test sets: cardiffnlp `tweet_sentiment_multilingual` test (870 per language, balanced 3 classes; the Hindi part is romanised) and `mteb/IndicSentiment` test (CC0, 998 product reviews per
+language, positive/negative only, plus the English source reviews). Metric: polar accuracy (argmax over P(pos) vs P(neg), chance 0.50) with a 1,000-resample bootstrap 95% CI; three-label macro-F1 on tweets.
+
+**Contamination check (exact match after normalisation, against each model's training data):** IndicSentiment: 0 overlap for both models. Tweets: clapAI's training data contains 762-868 of
+the 870 test tweets per language (via its copy of tyqiangz/multilingual-sentiments and TASS-2020), so **clapAI's tweet scores (macro-F1 0.60-0.87) are excluded as evidence**; lxyuan's training CSV contains 0-12.
+
+| Lang | lxyuan polar (998) | clapAI polar (paired n) | Paired difference lxyuan - clapAI (95% CI) |
+|---|---|---|---|
+| en | 0.829 | 0.927 (300) | -0.097 (-0.137..-0.057) clapAI |
+| hi | 0.676 | 0.613 (300; 66% neutral answers) | +0.060 (-0.010..+0.130) tie |
+| bn | 0.723 | 0.513 (300) | +0.210 lxyuan |
+| mr | 0.716 | 0.530 (300) | +0.207 lxyuan |
+| gu / kn / ml / pa / ta / ur | 0.743 / 0.697 / 0.685 / 0.679 / 0.646 / 0.728 | 0.46-0.53 (150 each) | +0.16..+0.31, lxyuan |
+| as / te / or / bd | 0.615 / 0.559 / 0.492 / 0.514 | 0.50-0.51 (150) | as lxyuan; te, or, bd tie |
+
+lxyuan on tweets: polar 0.79 ar, 0.75 de, 0.84 en, 0.78 es, 0.80 fr, 0.67 it, 0.68 pt, 0.66 Hinglish; macro-F1 only 0.36-0.47 because 1-5% of its answers are neutral.
+Speed (batch 16): lxyuan 50-180 ms/text, clapAI 200-1,400 ms/text. **Decision (owner, 2026-12-07): `en` -> clapAI, every other language -> lxyuan.** Per-language status in
+`backend/sentiment_models.json` (`--measured`): beta = polar >= 0.65 with CI low >= 0.60 on >= 150 texts. Known errors seen: clapAI "The food was great." -> neutral; lxyuan "Terrible service, never again." -> neutral.
+
 ## Caveats
 
 * Small samples: differences under about 0.03 F1 or 2 chrF++ points are noise.
