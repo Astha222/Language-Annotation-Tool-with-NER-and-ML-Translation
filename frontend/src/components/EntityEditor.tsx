@@ -1,14 +1,17 @@
 // Correct the entities the model found, one sentence at a time (modelled on the CFILT "NER Recognition and Correction Tool" used to build
 // the HiNER dataset): click a word, or two words for a phrase, then a tag in the legend; click an entity to change its tag, mark it as
 // doubtful or remove it. Toolbar: output style, Undo, Clear Tags, Previous / Next sentence, Tag Sentence (run the model again on this
-// sentence) and Save.
+// sentence) and Save. To find the way in a long text: Next doubt, Low score (the model was unsure), Find a word and Go to a number.
+// For a saved document the caller passes its own units instead of sentences (lines, spreadsheet rows, the cells of a column; see
+// DocumentEditor) and the parts already checked: then each unit can be marked as checked, which saves at once.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   EditEntity, Span, placeEntities, splitSentences, sentenceUnits, addEntity, relabelEntity, removeEntity, toggleDoubt,
-  clearSpan, replaceSpan, forSaving, normalizeLabel,
+  clearSpan, replaceSpan, forSaving, normalizeLabel, findAll, nextUnitWith, isLowScore, LOW_SCORE,
 } from '../utils/entityEdit';
+import { Segment, mergeSpans, addSpan, removeSpan, isChecked } from '../utils/docSegments';
 
 // The same colours as the rest of the app (HomeScreen NER_COLORS) for the five built-in tags.
 const BASE_LABELS: { key: string; name: string; bg: string; fg: string }[] = [
@@ -32,27 +35,52 @@ const STYLE_NAMES: Record<OutputStyle, string> = { color: 'Color encoded', inlin
 
 type Selection = { kind: 'tokens'; a: number; b: number } | { kind: 'entity'; index: number } | null;
 
+export interface SaveWhat { entities: boolean; checked: boolean }   // what changed since the last save
+
 interface Props {
   text: string;
   initialEntities: any[];
   editable: boolean;                                   // false: the entities can be looked at but not changed
   readOnlyNote?: string;
-  onSave?: (entities: EditEntity[]) => Promise<void>;
+  onSave?: (entities: EditEntity[], checked: Span[], what: SaveWhat) => Promise<void>;
   onTagSentence?: (sentence: string) => Promise<any[]>; // offsets in the result are relative to the sentence
   onChange?: (entities: EditEntity[]) => void;
   onDirtyChange?: (dirty: boolean) => void;          // true while there are changes that are not saved
+  segments?: Segment[];                                // units to step through instead of sentences (they may change while open)
+  unitName?: string;                                   // what one unit is called: sentence (default), line, row, cell
+  initialChecked?: Span[];                             // given: units can be marked as checked (saved with onSave at once)
 }
 
 const titleCase = (s: string) => s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, ' ');
 const pointer = Platform.OS === 'web' ? ({ cursor: 'pointer' } as any) : null;
 
-export default function EntityEditor({ text, initialEntities, editable, readOnlyNote, onSave, onTagSentence, onChange, onDirtyChange }: Props) {
+export default function EntityEditor({ text, initialEntities, editable, readOnlyNote, onSave, onTagSentence, onChange, onDirtyChange,
+  segments, unitName = 'sentence', initialChecked }: Props) {
   const [ents, setEnts] = useState<EditEntity[]>(() => placeEntities(text, initialEntities));
   const [savedJson, setSavedJson] = useState(() => JSON.stringify(placeEntities(text, initialEntities)));
   const [past, setPast] = useState<EditEntity[][]>([]);
+  const tracking = initialChecked !== undefined;
+  const [checked, setChecked] = useState<Span[]>(() => mergeSpans(initialChecked || []));
+  const [savedChecked, setSavedChecked] = useState(() => JSON.stringify(mergeSpans(initialChecked || [])));
   // Sentences are fixed when the editor opens; a boundary never cuts through an entity the model found.
-  const sentences = useMemo<Span[]>(() => splitSentences(text, placeEntities(text, initialEntities)), [text]);
-  const [idx, setIdx] = useState(0);
+  const sentences = useMemo<Segment[]>(() => {
+    const list = segments ?? splitSentences(text, placeEntities(text, initialEntities)).map((s, i) => ({ ...s, label: `Sentence ${i + 1}` }));
+    return list.length ? list : [{ start: 0, end: text.length, label: '' }];
+  }, [text, segments]);
+  const firstOpen = (list: Segment[], spans: Span[], from = 0) => {
+    for (let k = 0; k < list.length; k++) { const i = (from + k) % list.length; if (!isChecked(text, spans, list[i])) return i; }
+    return -1;
+  };
+  const [idx, setIdx] = useState(() => (tracking ? Math.max(0, firstOpen(sentences, mergeSpans(initialChecked || []))) : 0));
+  const [goTo, setGoTo] = useState('');
+  const [query, setQuery] = useState('');
+  const [found, setFound] = useState<Span | null>(null);           // the place Find a word went to, shown highlighted
+  const firstRun = useRef(true);
+  useEffect(() => {                                    // new units (another mode or column): start at the first unchecked one
+    if (firstRun.current) { firstRun.current = false; return; }
+    setIdx(tracking ? Math.max(0, firstOpen(sentences, checked)) : 0);
+    setSel(null);
+  }, [sentences]);
   const [sel, setSel] = useState<Selection>(null);
   const [style, setStyle] = useState<OutputStyle>('color');
   const [menuOpen, setMenuOpen] = useState(false);
@@ -63,9 +91,17 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
   const [notice, setNotice] = useState<{ msg: string; type: 'ok' | 'err' | 'info' } | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const dirty = JSON.stringify(ents) !== savedJson;
+  const entsJson = useMemo(() => JSON.stringify(ents), [ents]);
+  const checkedJson = useMemo(() => JSON.stringify(checked), [checked]);
+  const entsDirty = entsJson !== savedJson;
+  const checkedDirty = checkedJson !== savedChecked;
+  const dirty = entsDirty || checkedDirty;
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty]);
   const sentence = sentences[Math.min(idx, sentences.length - 1)];
+  const unit = unitName;
+  const Unit = unit.charAt(0).toUpperCase() + unit.slice(1);
+  const done = useMemo(() => (tracking ? sentences.filter((s) => isChecked(text, checked, s)).length : 0), [tracking, sentences, checked, text]);
+  const thisChecked = tracking && isChecked(text, checked, sentence);
   const { units, tokens } = useMemo(() => sentenceUnits(text, sentence, ents), [text, sentence, ents]);
 
   // Custom tags are kept on this device, so they are there next time.
@@ -131,7 +167,7 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
       if (ents[sel.index]?.entity_group !== label) commit(relabelEntity(ents, sel.index, label));
       else setSel(null);
     } else {
-      say('First click a word in the sentence (click a second word to mark a phrase), then click a tag.');
+      say(`First click a word in the ${unit} (click a second word to mark a phrase), then click a tag.`);
     }
   };
   const markDoubt = () => {
@@ -150,10 +186,10 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
   };
   const clearTags = () => {
     const next = clearSpan(ents, sentence);
-    if (next.length === ents.length) { say('This sentence has no tags to clear.'); return; }
+    if (next.length === ents.length) { say(`This ${unit} has no tags to clear.`); return; }
     commit(next);
   };
-  const go = (d: number) => { setIdx((i) => Math.min(sentences.length - 1, Math.max(0, i + d))); setSel(null); setMenuOpen(false); };
+  const go = (d: number) => { setIdx((i) => Math.min(sentences.length - 1, Math.max(0, i + d))); setSel(null); setMenuOpen(false); setFound(null); };
 
   const tagSentence = async () => {
     if (!onTagSentence || busy) return;
@@ -163,22 +199,82 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
       const next = replaceSpan(text, ents, sentence, fresh);
       commit(next);
       const found = next.filter((e) => e.start >= sentence.start && e.end <= sentence.end).length;
-      say(found ? `The model tagged ${found} entit${found === 1 ? 'y' : 'ies'} in this sentence (Undo brings back your tags).` : 'The model found no entities in this sentence.', 'ok');
+      say(found ? `The model tagged ${found} entit${found === 1 ? 'y' : 'ies'} in this ${unit} (Undo brings back your tags).` : `The model found no entities in this ${unit}.`, 'ok');
     } catch (err: any) {
       say(err?.response?.data?.detail || 'Tagging the sentence failed', 'err');
     } finally { setBusy(''); }
   };
 
-  const save = async () => {
-    if (!onSave || busy || !dirty) return;
+  // Save the entities and the checked parts. Returns false when saving failed.
+  const persist = async (spans: Span[], message: string): Promise<boolean> => {
+    if (!onSave) return false;
+    const spansJson = JSON.stringify(spans);
     setBusy('save');
     try {
-      await onSave(forSaving(ents));
-      setSavedJson(JSON.stringify(ents));
-      say('Corrections saved', 'ok');
+      await onSave(forSaving(ents), spans, { entities: entsDirty, checked: spansJson !== savedChecked });
+      setSavedJson(entsJson);
+      setSavedChecked(spansJson);
+      if (message) say(message, 'ok');
+      return true;
     } catch (err: any) {
       say(err?.response?.data?.detail || 'Saving failed', 'err');
+      return false;
     } finally { setBusy(''); }
+  };
+  const save = async () => {
+    if (!onSave || busy || !dirty) return;
+    await persist(checked, 'Corrections saved');
+  };
+
+  // Mark this unit as checked (saved at once, with any corrections) and go to the next unchecked one; or take the mark away.
+  const toggleChecked = async () => {
+    if (!tracking || !editable || busy) return;
+    const next = thisChecked ? removeSpan(checked, sentence) : addSpan(checked, sentence);
+    setChecked(next);
+    if (!(await persist(next, thisChecked ? `${Unit} marked as not checked` : ''))) { setChecked(checked); return; }
+    if (!thisChecked) {
+      const after = firstOpen(sentences, next, idx + 1);
+      if (after === -1) say(`Every ${unit} is checked.`, 'ok');
+      else { setIdx(after); setSel(null); }
+    }
+  };
+  const nextOpen = () => {
+    const after = firstOpen(sentences, checked, idx + 1);
+    if (after === -1) say(`Every ${unit} is checked.`, 'ok');
+    else { setIdx(after); setSel(null); setMenuOpen(false); }
+  };
+  const jump = () => {
+    const n = Number(goTo);
+    if (!Number.isInteger(n) || n < 1 || n > sentences.length) { say(`Type a number from 1 to ${sentences.length.toLocaleString()}.`, 'err'); return; }
+    setIdx(n - 1); setSel(null); setGoTo(''); setFound(null);
+  };
+
+  // Next doubt / Low score: the next entity of that kind, first further on in this unit, then in the units after it (going round).
+  type Mark = Span & { index: number };
+  const doubtMarks = useMemo<Mark[]>(() => ents.flatMap((e, i) => (e.doubt ? [{ start: e.start, end: e.end, index: i }] : [])), [ents]);
+  const lowMarks = useMemo<Mark[]>(() => ents.flatMap((e, i) => (isLowScore(e) ? [{ start: e.start, end: e.end, index: i }] : [])), [ents]);
+  const nextFlagged = (marks: Mark[], none: string) => {
+    const inUnit = (m: Span) => m.start < sentence.end && m.end > sentence.start;
+    const cur = sel?.kind === 'entity' ? ents[sel.index] : null;
+    const here = cur && inUnit(cur) ? marks.find((m) => m.start > cur.start && inUnit(m)) : undefined;
+    if (here) { setSel({ kind: 'entity', index: here.index }); return; }
+    const hit = nextUnitWith(sentences, idx, marks);
+    if (!hit) { say(none); return; }
+    setIdx(hit.unit); setSel({ kind: 'entity', index: marks[hit.mark].index }); setMenuOpen(false); setFound(null);
+  };
+
+  // Find a word (upper / lower case ignored): a new search starts at this unit, pressing Find again goes to the next unit that holds it.
+  // The place is highlighted.
+  const find = () => {
+    const q = query.trim();
+    if (!q) { say('Type a word to find.'); return; }
+    const spans = findAll(text, q);
+    const hit = spans.length ? nextUnitWith(sentences, found ? idx : idx - 1, spans) : null;
+    if (!hit) { say(spans.length ? `"${q}" is not in any ${unit} shown here (try another mode or column).` : `"${q}" is not in the text.`, 'err'); return; }
+    const place = spans[hit.mark];
+    setIdx(hit.unit); setSel(null); setMenuOpen(false); setFound(place);
+    const where = sentences[hit.unit].label || `${Unit} ${hit.unit + 1}`;
+    say(`"${q}" found in ${where} · ${spans.length >= 10000 ? '10,000+' : spans.length.toLocaleString()} place${spans.length === 1 ? '' : 's'} in the text`, 'ok');
   };
 
   const addLabel = () => {
@@ -229,12 +325,13 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
     <Text style={styles.sentence}>
       {units.map((u, k) => {
         const piece = text.slice(u.start, u.end);
-        if (u.kind === 'gap') return <Text key={k}>{piece}</Text>;
+        const hit = !!found && u.start < found.end && u.end > found.start;
+        if (u.kind === 'gap') return <Text key={k} style={hit && styles.found}>{piece}</Text>;
         if (u.kind === 'token') {
           const on = !!span && u.start >= span.start && u.end <= span.end;
           return (
             <Text key={k} onPress={editable ? () => clickToken(u.token) : undefined}
-              style={[editable && pointer, on && styles.tokenSelected]}>{piece}</Text>
+              style={[editable && pointer, hit && styles.found, on && styles.tokenSelected]}>{piece}</Text>
           );
         }
         const e = ents[u.entity];
@@ -249,7 +346,7 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
         }
         return (
           <Text key={k} onPress={() => clickEntity(u.entity)}
-            style={[pointer, styles.entity, { backgroundColor: c.bg, color: c.fg }, e.doubt && styles.entityDoubt, on && styles.entitySelected]}>
+            style={[pointer, styles.entity, { backgroundColor: c.bg, color: c.fg }, e.doubt && styles.entityDoubt, hit && styles.foundEntity, on && styles.entitySelected]}>
             {piece}
             <Text style={[styles.entityTag, { color: c.fg }]}>{` ${e.entity_group}${e.doubt ? ' ?' : ''}`}</Text>
           </Text>
@@ -261,7 +358,7 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
   const renderList = () => (
     <>
       <Text style={styles.sentencePlain}>{text.slice(sentence.start, sentence.end)}</Text>
-      {inSentence.length === 0 ? <Text style={styles.muted}>No entities in this sentence.</Text> : null}
+      {inSentence.length === 0 ? <Text style={styles.muted}>{`No entities in this ${unit}.`}</Text> : null}
       <View style={styles.chips}>
         {inSentence.map((e) => {
           const i = ents.indexOf(e);
@@ -293,7 +390,13 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
     <View>
       {/* status line */}
       <View style={styles.statusRow}>
-        <Text style={styles.sentenceCount}>{`Sentence ${idx + 1} / ${sentences.length}`}</Text>
+        <Text style={[styles.sentenceCount, thisChecked && styles.countChecked]}>
+          {segments ? `${sentence.label}  (${(idx + 1).toLocaleString()} / ${sentences.length.toLocaleString()})` : `Sentence ${idx + 1} / ${sentences.length}`}
+          {thisChecked ? '  ✓' : ''}
+        </Text>
+        {tracking ? (
+          <Text style={styles.progress}>{`${done.toLocaleString()} / ${sentences.length.toLocaleString()} ${unit}s checked`}</Text>
+        ) : null}
         <Text style={styles.muted}>
           {`${ents.length} entit${ents.length === 1 ? 'y' : 'ies'}`}{corrected ? ` · ${corrected} edited` : ''}{doubtful ? ` · ${doubtful} doubt` : ''}
         </Text>
@@ -357,8 +460,36 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
           {editable ? toolBtn('Clear Tags', clearTags, { disabled: !!busy }) : null}
           {toolBtn('◀ Previous', () => go(-1), { disabled: idx === 0 })}
           {toolBtn('Next ▶', () => go(1), { disabled: idx >= sentences.length - 1 })}
-          {editable && onTagSentence ? toolBtn(busy === 'tag' ? 'Tagging…' : 'Tag Sentence', tagSentence, { disabled: !!busy, kind: 'green' }) : null}
+          {editable && onTagSentence ? toolBtn(busy === 'tag' ? 'Tagging…' : `Tag ${Unit}`, tagSentence, { disabled: !!busy, kind: 'green' }) : null}
           {editable && onSave ? toolBtn(busy === 'save' ? 'Saving…' : 'Save', save, { disabled: !!busy || !dirty, kind: 'blue' }) : null}
+        </View>
+      </View>
+      {tracking ? (
+        <View style={styles.checkRow}>
+          {editable && onSave ? (
+            <TouchableOpacity onPress={toggleChecked} disabled={!!busy} style={[styles.checkBtn, thisChecked && styles.checkBtnOn, !!busy && styles.off]}>
+              <Text style={[styles.checkBtnText, thisChecked && styles.checkBtnTextOn]}>{thisChecked ? `✓ ${Unit} checked (undo)` : `✓ Mark ${unit} checked, next`}</Text>
+            </TouchableOpacity>
+          ) : null}
+          {toolBtn('Next unchecked ▶', nextOpen, { disabled: done === sentences.length })}
+        </View>
+      ) : null}
+      {/* finding the way in a long text */}
+      <View style={styles.checkRow}>
+        {toolBtn(`Next doubt (${doubtMarks.length.toLocaleString()}) ▶`, () => nextFlagged(doubtMarks, 'No entity is marked Doubt.'), { disabled: !doubtMarks.length })}
+        {toolBtn(`Low score < ${Math.round(LOW_SCORE * 100)}% (${lowMarks.length.toLocaleString()}) ▶`,
+          () => nextFlagged(lowMarks, 'No entity has a low model score.'), { disabled: !lowMarks.length })}
+        <View style={styles.findWrap}>
+          <TextInput style={[styles.goInput, styles.findInput]} value={query} onChangeText={(v) => { setQuery(v); setFound(null); }} onSubmitEditing={find}
+            placeholder="Find a word" placeholderTextColor="#9aa3b5" maxLength={100} />
+          {toolBtn('Find ▶', find, { disabled: !query.trim() })}
+          {sentences.length > 1 ? (
+            <>
+              <TextInput style={styles.goInput} value={goTo} onChangeText={setGoTo} onSubmitEditing={jump} placeholder={`Go to ${unit} #`}
+                placeholderTextColor="#9aa3b5" keyboardType="number-pad" maxLength={7} />
+              {toolBtn('Go', jump)}
+            </>
+          ) : null}
         </View>
       </View>
       {notice ? (
@@ -416,6 +547,18 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
 const styles = StyleSheet.create({
   statusRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 8 },
   sentenceCount: { fontSize: 12, fontWeight: '700', color: '#fff', backgroundColor: '#6b7280', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 },
+  countChecked: { backgroundColor: '#16a34a' },
+  progress: { fontSize: 12, fontWeight: '700', color: '#15803d' },
+  checkRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 10 },
+  checkBtn: { borderWidth: 1, borderColor: '#16a34a', borderRadius: 6, paddingHorizontal: 12, paddingVertical: 7, backgroundColor: '#fff' },
+  checkBtnOn: { backgroundColor: '#16a34a' },
+  checkBtnText: { fontSize: 13, fontWeight: '700', color: '#15803d' },
+  checkBtnTextOn: { color: '#fff' },
+  goInput: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 6, fontSize: 13, width: 120, color: '#1a1f36' },
+  findWrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  findInput: { width: 150 },
+  found: { backgroundColor: '#fde68a' },
+  foundEntity: { borderWidth: 2, borderColor: '#f59e0b' },
   saveState: { fontSize: 12, fontWeight: '700', marginLeft: 'auto' as any },
   saveStateDirty: { color: '#b45309' },
   saveStateClean: { color: '#16a34a' },

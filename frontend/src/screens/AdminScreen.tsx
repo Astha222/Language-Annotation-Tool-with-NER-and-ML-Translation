@@ -62,6 +62,7 @@ interface AdminUser {
   is_owner?: boolean;       // the one admin
   portal_admin?: boolean;   // a co-admin (given by the owner)
   signup_type?: string;     // normal | rented (what the person chose when registering)
+  pending_request?: RentReq | null;   // the ID rent request still waiting for an answer
 }
 
 interface RentReq {
@@ -161,6 +162,7 @@ export default function AdminScreen() {
   const [rResetUsage, setRResetUsage] = useState(false);
   const [rPolicy, setRPolicy] = useState('');
   const [rExtras, setRExtras] = useState<string[]>([]);
+  const [rNote, setRNote] = useState('');          // message to the user on the request this form answers
 
   // Access policies (from the server) and the Approve / Access modal
   const [catalog, setCatalog] = useState<AccessCatalog | null>(null);
@@ -363,6 +365,25 @@ export default function AdminScreen() {
     setRResetUsage(false);
     setRPolicy(u.access_policy === 'none' ? '' : u.access_policy);
     setRExtras(u.access_extras || []);
+    setRNote('');
+    if (u.pending_request) fillFromRequest(u.pending_request, u);   // start from what the user asked for
+  };
+
+  // Fill the form with the user's request; the admin can keep it or change any field
+  const fillFromRequest = (r: RentReq, u: AdminUser | null = rentTarget) => {
+    setRDays(String(r.requested_days));
+    setRPlan(r.plan_name || `${r.requested_days} Days`);
+    if (r.offered_amount > 0) setRAmount(String(r.offered_amount));
+    if (r.requested_max_analyses) setRMaxAnalyses(String(r.requested_max_analyses));
+    else setRMaxAnalyses(u?.rent_max_analyses ? String(u.rent_max_analyses) : '100');
+    setRMaxChars(r.requested_max_chars ? String(r.requested_max_chars) : (u?.rent_max_chars ? String(u.rent_max_chars) : ''));
+  };
+
+  const rejectFromRentModal = () => {
+    const r = rentTarget?.pending_request;
+    if (!r) return;
+    setRentTarget(null);
+    openDecideModal(r, 'rejected');
   };
 
   const handleSaveRent = async () => {
@@ -381,11 +402,12 @@ export default function AdminScreen() {
           rent_max_chars: rMaxChars.trim() ? parseInt(rMaxChars, 10) : 0,
           reset_usage: rResetUsage,
           ...(rPolicy ? { access_policy: rPolicy, access_extras: rExtras } : {}),
+          ...(rentTarget.pending_request ? { request_id: rentTarget.pending_request.id, admin_note: rNote.trim() || null } : {}),
         },
         authHeaders(),
       );
       setRentTarget(null);
-      showToast(`Rental updated for @${rentTarget.username}`, 'success');
+      showToast(rentTarget.pending_request ? `Request approved for @${rentTarget.username}` : `Rental updated for @${rentTarget.username}`, 'success');
       await loadAll();
     } catch (err: any) {
       showToast(err?.response?.data?.detail || 'Rental update failed', 'error');
@@ -654,6 +676,17 @@ export default function AdminScreen() {
                       </View>
                     </View>
 
+                    {u.pending_request ? (
+                      <View style={styles.requestBar}>
+                        <Text style={styles.requestText}>
+                          Asked for an ID: <Text style={styles.bold}>{u.pending_request.requested_days} days</Text>
+                          {u.pending_request.offered_amount > 0 ? ` · offers ₹${u.pending_request.offered_amount}` : ''}
+                          {u.pending_request.requested_max_analyses ? ` · ${u.pending_request.requested_max_analyses} analyses` : ''}
+                          {u.pending_request.note ? ` · "${u.pending_request.note}"` : ''}
+                        </Text>
+                      </View>
+                    ) : null}
+
                     {u.is_rented ? (
                       <View style={styles.rentInfoBar}>
                         <Text style={styles.rentInfoText}>
@@ -690,7 +723,9 @@ export default function AdminScreen() {
                       ) : null}
                       {u.role !== 'admin' ? (
                         <TouchableOpacity style={styles.actViolet} onPress={() => openRentModal(u)}>
-                          <Text style={styles.actVioletText}>{u.is_rented ? 'Rent / Renew' : 'Rent ID'}</Text>
+                          <Text style={styles.actVioletText}>
+                            {u.pending_request ? `Review request (${u.pending_request.requested_days}d)` : u.is_rented ? 'Rent / Renew' : 'Rent ID'}
+                          </Text>
                         </TouchableOpacity>
                       ) : null}
                       {u.is_rented ? (
@@ -839,6 +874,7 @@ export default function AdminScreen() {
                       </Text>
                     </View>
                     <Text style={styles.email}>{a.source_lang} → {a.target_lang}</Text>
+                    {typeof a.checked_percent === 'number' ? <Text style={[styles.email, styles.textGreen]}>{`✓ ${a.checked_percent}% checked`}</Text> : null}
                   </View>
                   <Text style={styles.noteLine} numberOfLines={2}>{a.original_text}</Text>
                   {a.translated_text ? <Text style={[styles.email, { marginTop: 4 }]} numberOfLines={2}>→ {a.translated_text}</Text> : null}
@@ -939,7 +975,37 @@ export default function AdminScreen() {
         <View style={styles.modalOverlay}>
           <ScrollView contentContainerStyle={styles.modalScroll} style={{ width: '100%' }}>
             <View style={styles.modal}>
-              <Text style={styles.modalTitle}>Rent / Renew ID: @{rentTarget.username}</Text>
+              <Text style={styles.modalTitle}>
+                {rentTarget.pending_request ? 'ID rent request' : 'Rent / Renew ID'}: @{rentTarget.username}
+              </Text>
+              {rentTarget.pending_request ? (() => {
+                const r = rentTarget.pending_request;
+                const changed = String(r.requested_days) !== rDays.trim();
+                return (
+                  <View style={styles.requestBox}>
+                    <Text style={styles.requestBoxTitle}>@{rentTarget.username} asked for</Text>
+                    <Text style={styles.requestText}>
+                      <Text style={styles.bold}>{r.requested_days} days</Text>
+                      {r.plan_name && r.plan_name.toLowerCase() !== `${r.requested_days} days` ? ` · ${r.plan_name}` : ''}
+                      {r.offered_amount > 0 ? ` · offers ₹${r.offered_amount}` : ''}
+                      {r.requested_max_analyses ? ` · ${r.requested_max_analyses} analyses` : ''}
+                      {r.requested_max_chars ? ` · ${r.requested_max_chars.toLocaleString()} chars` : ''}
+                    </Text>
+                    {r.note ? <Text style={styles.requestText}>Note: "{r.note}"</Text> : null}
+                    <Text style={styles.requestMeta}>Asked on {new Date(r.created_at).toLocaleString()}</Text>
+                    {changed ? (
+                      <View style={styles.requestChangedRow}>
+                        <Text style={styles.requestChanged}>You are giving {rDays.trim() || '?'} days instead of {r.requested_days}.</Text>
+                        <TouchableOpacity style={styles.actGhost} onPress={() => fillFromRequest(r)}>
+                          <Text style={styles.actGhostText}>Use their request</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <Text style={styles.requestSame}>The form below is filled with their request. Keep it or change it.</Text>
+                    )}
+                  </View>
+                );
+              })() : null}
               <View style={styles.switchRow}>
                 <TouchableOpacity style={[styles.switchPill, rMode === 'extend' && styles.switchPillActive]} onPress={() => setRMode('extend')}>
                   <Text style={[styles.switchPillText, rMode === 'extend' && styles.switchPillTextActive]}>Extend Expiry</Text>
@@ -991,12 +1057,27 @@ export default function AdminScreen() {
                 </TouchableOpacity>
               </View>
 
+              {rentTarget.pending_request ? (
+                <>
+                  <Text style={styles.mLabel}>Message to @{rentTarget.username} (optional)</Text>
+                  <TextInput style={styles.mInput} value={rNote} onChangeText={setRNote} placeholder="Shown to the user on their request" />
+                </>
+              ) : null}
+
               <View style={styles.modalBtns}>
                 <TouchableOpacity style={styles.mCancel} onPress={() => setRentTarget(null)}>
                   <Text style={styles.mCancelText}>Cancel</Text>
                 </TouchableOpacity>
+                {rentTarget.pending_request ? (
+                  <TouchableOpacity style={[styles.actPink, { paddingVertical: 10, paddingHorizontal: 16, justifyContent: 'center' }]} onPress={rejectFromRentModal} disabled={saving}>
+                    <Text style={styles.actPinkText}>Reject request</Text>
+                  </TouchableOpacity>
+                ) : null}
                 <TouchableOpacity style={styles.mConfirm} onPress={handleSaveRent} disabled={saving}>
-                  <Text style={styles.mConfirmText}>{saving ? 'Saving…' : 'Activate Rent'}</Text>
+                  <Text style={styles.mConfirmText}>
+                    {saving ? 'Saving…' : !rentTarget.pending_request ? 'Activate Rent'
+                      : String(rentTarget.pending_request.requested_days) === rDays.trim() ? 'Approve as asked' : 'Approve with changes'}
+                  </Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -1210,6 +1291,20 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#EDE9FE', gap: 3,
   },
   rentInfoText: { fontSize: 12, color: '#4c1d95' },
+  requestBar: {
+    marginTop: 10, backgroundColor: '#FFFBEB', borderRadius: 10, padding: 10,
+    borderWidth: 1, borderColor: '#FDE68A',
+  },
+  requestBox: {
+    marginTop: 4, marginBottom: 8, backgroundColor: '#FFFBEB', borderRadius: 12, padding: 12,
+    borderWidth: 1, borderColor: '#FDE68A', gap: 4,
+  },
+  requestBoxTitle: { fontSize: 11, fontWeight: '800', color: '#b45309', textTransform: 'uppercase' },
+  requestText: { fontSize: 13, color: '#78350f' },
+  requestMeta: { fontSize: 11, color: '#a16207' },
+  requestSame: { fontSize: 12, color: '#15803d', marginTop: 4 },
+  requestChangedRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 4 },
+  requestChanged: { fontSize: 12, fontWeight: '700', color: '#b45309' },
   bold: { fontWeight: '800' },
 
   actionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },

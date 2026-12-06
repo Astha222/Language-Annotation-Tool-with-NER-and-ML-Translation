@@ -7,10 +7,11 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
 import { LANGUAGE_NAMES } from '../utils/languages';
-import EntityEditor from '../components/EntityEditor';
+import EntityEditor, { SaveWhat } from '../components/EntityEditor';
+import DocumentEditor from '../components/DocumentEditor';
+import { EditEntity, Span, allPlaced, placeEntities, forSaving } from '../utils/entityEdit';
 import SentimentPanel from '../components/SentimentPanel';
 import { SentimentResult, parseSentiment } from '../utils/sentiment';
-import { EditEntity, allPlaced, placeEntities, forSaving } from '../utils/entityEdit';
 
 const NER_COLORS: Record<string, { bg: string; text: string; label: string }> = {
   PER:  { bg: '#e3f2fd', text: '#1565c0', label: 'Person' },
@@ -46,6 +47,7 @@ interface ReviewItem {
   review_notes: string | null;
   reviewed_by: string | null;
   reviewed_at: string | null;
+  checked_percent?: number | null;  // how much was marked checked in the line / row / column editor
 }
 
 function Toast({ message, type }: { message: string; type: 'success' | 'error' | 'info' }) {
@@ -102,7 +104,8 @@ export default function ReviewScreen() {
   const [editEntities, setEditEnts] = useState<any[]>([]);           // the full saved entity list (the queue sends at most 200)
   const [opening, setOpening]       = useState<number | null>(null); // entry being loaded for Edit or Correct entities
   // Correct entities: the same editor as on the Annotate page, on the full saved entry
-  const [correct, setCorrect]       = useState<{ id: number; key: number; text: string; entities: any[]; lang: string } | null>(null);
+  // doc: an uploaded document, corrected piece by piece in DocumentEditor (which loads the entry itself)
+  const [correct, setCorrect]       = useState<{ id: number; key: number; text: string; entities: any[]; lang: string; doc?: boolean } | null>(null);
   const [correctDirty, setCorrectDirty] = useState(false);
   const [saving, setSaving]         = useState(false);
   const [rejectId, setRejectId]     = useState<number | null>(null);
@@ -208,6 +211,12 @@ export default function ReviewScreen() {
   const openCorrect = async (item: ReviewItem) => {
     if (correct?.id === item.id) { closeCorrect(); return; }
     if (!closeCorrect()) return;
+    if (item.source_name) {
+      setEditId(null);
+      setExpanded(item.id);
+      setCorrect({ id: item.id, key: Date.now(), text: '', entities: [], lang: item.source_lang || 'auto', doc: true });
+      return;
+    }
     setOpening(item.id);
     try {
       const { full, entities } = await loadFull(item.id);
@@ -229,6 +238,27 @@ export default function ReviewScreen() {
     const res = await axios.patch(`${BACKEND_URL}/api/annotations/${id}`, { ner_tags: JSON.stringify(entities) }, authHeaders());
     setItems(prev => prev.map(it => it.id === id ? { ...it, ...res.data } : it));
     showToast('Entities saved — review status reset to Pending', 'success');
+  };
+
+  // A document: changed entities go through PATCH (the review status goes back to Pending, as above); marking parts as checked
+  // alone uses PUT, which keeps the review status.
+  const saveDocCorrect = async (entities: EditEntity[], checked: Span[], what: SaveWhat) => {
+    if (!correct) return;
+    const id = correct.id;
+    const body: Record<string, any> = { checked: checked.map((s) => [s.start, s.end]) };
+    if (what.entities) {
+      body.ner_tags = JSON.stringify(entities);
+      const res = await axios.patch(`${BACKEND_URL}/api/annotations/${id}`, body, authHeaders());
+      setItems(prev => prev.map(it => it.id === id ? { ...it, ...res.data } : it));
+      showToast('Entities saved — review status reset to Pending', 'success');
+    } else {
+      const res = await axios.put(`${BACKEND_URL}/api/annotations/${id}`, body, authHeaders());
+      setItems(prev => prev.map(it => it.id === id ? { ...it, checked_percent: res.data.checked_percent } : it));
+    }
+  };
+  const tagPiece = async (piece: string, lang: string): Promise<any[]> => {
+    const res = await axios.post(`${BACKEND_URL}/api/ner`, { text: piece, lang: lang || 'auto' }, authHeaders());
+    return res.data.entities || [];
   };
 
   const tagSentence = async (sentence: string): Promise<any[]> => {
@@ -379,6 +409,9 @@ export default function ReviewScreen() {
                       {item.source_name ? (
                         <Text style={styles.fileBadge} numberOfLines={1}>{item.source_name}</Text>
                       ) : null}
+                      {typeof item.checked_percent === 'number' ? (
+                        <Text style={styles.checkedBadge}>{`✓ ${item.checked_percent}% checked`}</Text>
+                      ) : null}
                     </View>
                     <Text style={styles.expandIcon}>{isExpanded ? '▲' : '▼'}</Text>
                   </View>
@@ -457,7 +490,21 @@ export default function ReviewScreen() {
                 )}
 
                 {/* Correct entities: the Annotate page's editor */}
-                {isCorrecting && correct ? (
+                {isCorrecting && correct?.doc ? (
+                  <View style={styles.correctBox}>
+                    <Text style={styles.editFormTitle}>{`Check and correct: ${item.source_name}`}</Text>
+                    <DocumentEditor
+                      key={correct.key}
+                      annotationId={correct.id}
+                      token={token}
+                      editable
+                      onSave={saveDocCorrect}
+                      onTagSentence={can('ner.run') ? tagPiece : undefined}
+                      onDirtyChange={setCorrectDirty}
+                    />
+                    <Text style={styles.editHint}>Saving corrected entities resets the review status to Pending; marking parts as checked does not.</Text>
+                  </View>
+                ) : isCorrecting && correct ? (
                   <View style={styles.correctBox}>
                     <Text style={styles.editFormTitle}>Correct entities</Text>
                     <EntityEditor
@@ -618,6 +665,10 @@ const styles = StyleSheet.create({
   statusBadge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 20 },
   statusBadgeText: { fontSize: 12, fontWeight: '700' },
   langChip: { fontSize: 12, color: '#7c6f9e', fontWeight: '500' },
+  checkedBadge: {
+    fontSize: 11, fontWeight: '700', color: '#15803d', backgroundColor: '#dcfce7', borderRadius: 10,
+    paddingHorizontal: 8, paddingVertical: 2, overflow: 'hidden',
+  },
   fileBadge: {
     fontSize: 11, color: '#7c3aed', fontWeight: '600', backgroundColor: '#EDE9FE',
     paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8, maxWidth: 180,
