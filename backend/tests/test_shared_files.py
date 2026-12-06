@@ -243,7 +243,7 @@ def test_sending_checks_that_nothing_changed_since_the_preview(client, admin, st
     _api(client, admin, "POST", f"/api/admin/groups/{gid}/members", json={"user_ids": [joiner.id]})
     r = _api(client, admin, "POST", f"/api/admin/files/{stored['id']}/share", 409, json={"group_ids": [gid], "fingerprint": plan["fingerprint"]})
     assert "preview" in r["detail"] and _mine(client, joiner) == {}
-    for changed in ({"can_download": True}, {"expires_on": datetime.now(timezone.utc).date().isoformat()}):    # also the rights and the date
+    for changed in ({"can_download": True}, {"expires_on": datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()}):    # also the rights and the date
         _api(client, admin, "POST", f"/api/admin/files/{stored['id']}/share", 409, json={"group_ids": [gid], "fingerprint": plan["fingerprint"], **changed})
     for bad in ({}, {"user_ids": [99999999]}, {"group_ids": [99999999]}):
         _api(client, admin, "POST", f"/api/admin/files/{stored['id']}/share/preview", 400, json=bad)

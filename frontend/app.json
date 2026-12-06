@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "AI",
+    "name": "Language Annotation Tool",
     "slug": "AI",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -19,6 +19,7 @@
       "predictiveBackGestureEnabled": false
     },
     "web": {
+      "name": "Language Annotation Tool",
       "favicon": "./assets/favicon.png"
     }
   }
