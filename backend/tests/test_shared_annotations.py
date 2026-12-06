@@ -134,7 +134,7 @@ def test_access_ends_like_files_and_the_copy_in_the_history_stays(client, main_m
     _api(client, admin, "POST", f"/api/admin/annotation-shares/{sent['share_id']}/revoke")
     assert _mine_items(client, reader) == {}
     assert client.get(f"/api/annotations/{copy_id}", headers=reader.headers).status_code == 200
-    _share(client, admin, it["id"], user_ids=[reader.id], expires_on=datetime.now(timezone.utc).date().isoformat())
+    _share(client, admin, it["id"], user_ids=[reader.id], expires_on=datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat())
     db = main_module.SessionLocal()
     for s in db.query(main_module.AnnotationShareDB).filter_by(item_id=it["id"]).all():
         s.expires_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(timespec="microseconds")

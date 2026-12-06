@@ -216,7 +216,7 @@ def test_entities_must_match_the_task_text(client, admin, task, worker):
 
 def test_work_after_the_last_day_is_marked_late(client, main_module, admin, task, worker):
     account = worker()
-    t = task(due_on=datetime.now(timezone.utc).date().isoformat())
+    t = task(due_on=datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat())
     _assign(client, admin, t["id"], user_ids=[account.id])
     db = main_module.SessionLocal()
     db.get(main_module.TaskDB, t["id"]).due_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(timespec="microseconds")
