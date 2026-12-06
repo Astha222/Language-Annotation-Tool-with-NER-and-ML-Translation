@@ -7,7 +7,7 @@ import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'rea
 import axios from 'axios';
 import { BACKEND_URL } from '../config';
 import EntityEditor, { SaveWhat } from './EntityEditor';
-import { EditEntity, Span, placeEntities } from '../utils/entityEdit';
+import { EditEntity, Span, allPlaced, placeEntities } from '../utils/entityEdit';
 import {
   Layout, Mode, MODE_NAMES, UNIT_NAMES, modesFor, lineSegments, sentenceSegments, rowSegments, tableColumns, columnSegments, isSpreadsheetName,
 } from '../utils/docSegments';
@@ -25,6 +25,22 @@ interface Props {
 }
 
 interface Loaded { text: string; entities: any[]; layout: Layout | null; checked: Span[]; name: string | null; lang: string }
+
+/**
+ * Saving with the Review page's rule: changed entities go through PATCH, which sets the review status back to Pending (the content
+ * changed); marking parts as checked alone goes through PUT, which keeps the review status. Resolves to the saved entry.
+ */
+export function saveWithReviewRule(annotationId: number, token: string | null) {
+  const auth = { headers: { Authorization: `Bearer ${token}` } };
+  return async (entities: EditEntity[], checked: Span[], what: SaveWhat): Promise<any> => {
+    const body: Record<string, any> = { checked: checked.map((s) => [s.start, s.end]) };
+    if (what.entities) {
+      body.ner_tags = JSON.stringify(entities);
+      return (await axios.patch(`${BACKEND_URL}/api/annotations/${annotationId}`, body, auth)).data;
+    }
+    return (await axios.put(`${BACKEND_URL}/api/annotations/${annotationId}`, body, auth)).data;
+  };
+}
 
 export default function DocumentEditor({ annotationId, token, editable, readOnlyNote, onSave, onTagSentence, onDirtyChange, onClose }: Props) {
   const [data, setData] = useState<Loaded | null>(null);
@@ -80,6 +96,10 @@ export default function DocumentEditor({ annotationId, token, editable, readOnly
 
   if (error) return <Text style={styles.error}>{error}</Text>;
   if (!data) return <View style={styles.loading}><ActivityIndicator color="#7c3aed" /><Text style={styles.muted}>Loading the document…</Text></View>;
+  // An entry that holds only a summary of its entities (word and count, no place in the text) cannot be corrected piece by piece.
+  if (data.entities.length && !allPlaced(data.entities)) {
+    return <Text style={styles.error}>This entry keeps only a summary of its entities (no place in the text), so they cannot be corrected here.</Text>;
+  }
 
   const modes = modesFor(data.layout, data.name);
   const oldSheet = isSpreadsheetName(data.name) && data.layout?.kind !== 'table';
