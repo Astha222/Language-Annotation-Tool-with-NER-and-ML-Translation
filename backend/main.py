@@ -3265,6 +3265,8 @@ class AdminRentGrant(BaseModel):
     details:           Optional[str] = None
     access_policy:     Optional[str] = None       # not given = keep the account's policy and extras
     access_extras:     Optional[List[str]] = None
+    request_id:        Optional[int] = None       # the user's pending request the admin answered with this form
+    admin_note:        Optional[str] = None       # shown to the user on that request
 
 
 class AdminRentPatch(BaseModel):
@@ -3319,9 +3321,22 @@ def _check_rental_setup(user: UserDB):
         raise HTTPException(status_code=400, detail="Set an analysis limit of at least 1 for this rented ID.")
 
 
+def _pending_requests(db: Session, user_ids: Optional[List[int]] = None) -> dict:
+    """The newest pending ID rent request of each user (user id -> request), so the admin sees what was asked."""
+    query = db.query(RentalRequestDB).filter(RentalRequestDB.status == "pending")
+    if user_ids is not None:
+        query = query.filter(RentalRequestDB.user_id.in_(user_ids))
+    found = {}
+    for r in query.order_by(RentalRequestDB.id.asc()).all():
+        found[r.user_id] = r
+    return found
+
+
 def _admin_user_out(db: Session, user: UserDB) -> dict:
     out = _user_to_out(user)
     out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == user.id).count()
+    pending = _pending_requests(db, [user.id]).get(user.id)
+    out["pending_request"] = _rental_request_to_dict(pending, user) if pending else None
     return out
 
 
@@ -3482,6 +3497,7 @@ def admin_list_users(
         .group_by(AnnotationDB.user_id)
         .all()
     )
+    pending = _pending_requests(db)
     q = search.strip().lower()
     items = []
     for u in users:
@@ -3489,6 +3505,7 @@ def admin_list_users(
             continue
         out = _user_to_out(u)
         out["annotation_count"] = int(counts.get(u.id, 0))
+        out["pending_request"] = _rental_request_to_dict(pending[u.id], u) if u.id in pending else None
         if filter == "pending" and out["access_state"] != "pending":
             continue
         if filter == "active" and not out["is_active"]:
@@ -5402,6 +5419,10 @@ def admin_grant_or_renew_rent(
         raise HTTPException(status_code=404, detail="User not found")
     if _is_admin(target):
         raise HTTPException(status_code=400, detail="Admin accounts do not use ID rentals.")
+    # The form answers the user's pending request: the admin saw what was asked and kept or changed it.
+    asked = _pending_requests(db, [target.id]).get(target.id)
+    if body.request_id is not None and (asked is None or asked.id != body.request_id):
+        raise HTTPException(status_code=409, detail="That request was already answered. Refresh the list and try again.")
 
     now = datetime.now(timezone.utc)
     was_rented = bool(target.is_rented)
@@ -5437,15 +5458,28 @@ def admin_grant_or_renew_rent(
     _check_rental_setup(target)
 
     action = "renewed" if (was_rented and body.mode == "extend") else "granted"
+    details = body.details or f"{action.title()} for {body.duration_days} days ({target.rent_plan_name})"
+    if asked is not None:
+        # Every pending request of the user is answered by this rental, so none stays waiting
+        for r in db.query(RentalRequestDB).filter(RentalRequestDB.user_id == target.id, RentalRequestDB.status == "pending").all():
+            r.status = "approved"
+            r.admin_note = (body.admin_note or "").strip()[:500] or None
+            r.reviewed_by = admin.username
+            r.reviewed_at = now.isoformat()
+        action = "approved_request"
+        asked_text = "as asked" if asked.requested_days == body.duration_days else f"asked {asked.requested_days} days"
+        details = body.details or f"Approved request #{asked.id} for {body.duration_days} days ({asked_text}, {target.rent_plan_name})"
     _log_rental(
         db, target, action=action, actor=admin.username,
         duration_days=body.duration_days, amount=target.rent_amount,
-        paid=target.rent_paid, expires_at=new_exp,
-        details=body.details or f"{action.title()} for {body.duration_days} days ({target.rent_plan_name})",
+        paid=target.rent_paid, expires_at=new_exp, details=details,
     )
     db.commit()
     db.refresh(target)
-    _log_activity(target.id, target.username, f"admin.rent_{action}", actor=admin.username, details=change)
+    if asked is not None:
+        _log_activity(target.id, target.username, "admin.request_approved", actor=admin.username, ref_id=asked.id, details=change)
+    else:
+        _log_activity(target.id, target.username, f"admin.rent_{action}", actor=admin.username, details=change)
     _stop_jobs_without_access(target.id)
     return _admin_user_out(db, target)
 
