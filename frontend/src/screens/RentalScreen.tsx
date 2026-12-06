@@ -130,6 +130,20 @@ export default function RentalScreen() {
         </View>
       ) : null}
 
+      {/* A normal account's daily limit (India-time day) */}
+      {user?.daily_usage?.applies ? (
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Today's usage · normal account</Text>
+          <Text style={{ fontSize: 15, fontWeight: '700', color: '#1e1b4b', marginTop: 6 }}>
+            {`${user.daily_usage.used_analyses}${user.daily_usage.max_analyses ? ` / ${user.daily_usage.max_analyses}` : ''} analyses`}
+            {`  ·  ${user.daily_usage.used_chars.toLocaleString()}${user.daily_usage.max_chars ? ` / ${user.daily_usage.max_chars.toLocaleString()}` : ''} characters`}
+          </Text>
+          <Text style={{ fontSize: 12, color: '#6b7280', marginTop: 6 }}>
+            The limit starts again at midnight (India time). Each NER or translation counts as one analysis. For more, request a rented ID below.
+          </Text>
+        </View>
+      ) : null}
+
       {/* Current ID & Rental Summary Card */}
       <View style={styles.card}>
         <View style={styles.cardHeader}>

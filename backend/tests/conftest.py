@@ -28,6 +28,8 @@ os.environ.update({
     "MYMEMORY_EMAIL": "",
     "CORS_ORIGINS": "http://localhost:8081",
     "ADMIN_USERNAME": "", "ADMIN_PASSWORD": "", "ADMIN_EMAIL": "",   # no admin account from a developer's .env
+    # Most tests were written for "every new account waits for approval" and no daily limit; test_account_types.py turns both on
+    "OPEN_REGISTRATION_POLICY": "none", "NORMAL_DAILY_MAX_ANALYSES": "0", "NORMAL_DAILY_MAX_CHARS": "0",
     "PRELOAD_MODELS": "none",              # tests must never load a real model at startup
     "RESULT_CACHE_PATH": "off",            # tests must not read or write a real cache file
     "NER_MODEL_EN": "", "NER_MODEL_HI": "", "NER_MODEL_MULTI": "", "NER_MODELS_FILE": "",   # tests check the bundled model registry, not a developer's overrides
