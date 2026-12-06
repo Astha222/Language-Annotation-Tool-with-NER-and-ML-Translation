@@ -333,7 +333,7 @@ export default function AdminUserDetails({ userId, token, isSelf, version, onBac
             <>
               {work.items.map((a: any) => (
                 <View key={a.id} style={ui.line}>
-                  <Text style={ui.small}>{`#${a.id} · ${a.source_lang} → ${a.target_lang} · ${a.review_status}`}</Text>
+                  <Text style={ui.small}>{`#${a.id} · ${a.source_lang} → ${a.target_lang} · ${a.review_status}${typeof a.checked_percent === 'number' ? ` · ✓ ${a.checked_percent}% checked` : ''}`}</Text>
                   <Text style={ui.text} numberOfLines={2}>{a.original_text}</Text>
                   <TouchableOpacity style={[ui.btn, { alignSelf: 'flex-start', marginTop: 6 }, busy && ui.off]} disabled={busy} onPress={() => openText(a.id)}>
                     <Text style={ui.btnText}>Open full text</Text>

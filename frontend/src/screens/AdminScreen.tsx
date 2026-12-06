@@ -874,6 +874,7 @@ export default function AdminScreen() {
                       </Text>
                     </View>
                     <Text style={styles.email}>{a.source_lang} → {a.target_lang}</Text>
+                    {typeof a.checked_percent === 'number' ? <Text style={[styles.email, styles.textGreen]}>{`✓ ${a.checked_percent}% checked`}</Text> : null}
                   </View>
                   <Text style={styles.noteLine} numberOfLines={2}>{a.original_text}</Text>
                   {a.translated_text ? <Text style={[styles.email, { marginTop: 4 }]} numberOfLines={2}>→ {a.translated_text}</Text> : null}

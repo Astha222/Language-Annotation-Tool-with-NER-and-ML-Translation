@@ -65,24 +65,38 @@ class FakeCollection:
     def insert_one(self, doc):
         self.docs.append(dict(doc))
 
-    def find_one(self, query):
+    @staticmethod
+    def _project(doc, projection):
+        """Like MongoDB: {"a": 1} keeps only a (and _id), {"a": 0} leaves a out. Returns a copy."""
+        if doc is None or not projection:
+            return doc
+        if all(v == 0 for v in projection.values()):
+            return {k: v for k, v in doc.items() if k not in projection}
+        return {k: v for k, v in doc.items() if projection.get(k) or k == "_id"}
+
+    def _find_stored(self, query):
         return next((d for d in self.docs if all(d.get(k) == v for k, v in query.items())), None)
 
-    def find(self, query):
+    def find_one(self, query, projection=None):
+        return self._project(self._find_stored(query), projection)
+
+    def find(self, query, projection=None):
         key, cond = next(iter(query.items()))
         wanted = set(cond["$in"]) if isinstance(cond, dict) else {cond}
-        return [d for d in self.docs if d.get(key) in wanted]
+        return [self._project(d, projection) for d in self.docs if d.get(key) in wanted]
 
     def update_one(self, query, update, upsert=False):
-        doc = self.find_one(query)
+        doc = self._find_stored(query)
         if doc is None and upsert:
             doc = dict(query)
             self.docs.append(doc)
         if doc is not None:
             doc.update(update.get("$set", {}))
+            for key in update.get("$unset", {}):
+                doc.pop(key, None)
 
     def delete_one(self, query):
-        doc = self.find_one(query)
+        doc = self._find_stored(query)
         if doc is not None:
             self.docs.remove(doc)
 
