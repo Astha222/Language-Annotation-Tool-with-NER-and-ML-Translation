@@ -4,14 +4,17 @@ Start the backend first, preferably against throw-away databases, then run this 
 
     # terminal 1 (backend folder)
     POSTGRES_URL=sqlite:///<scratch>/e2e.db MONGO_DB=annotationtool_e2e PRELOAD_MODELS=none python -m uvicorn main:app --port 8000
-    # terminal 2 (new accounts can do nothing until the admin approves them, so the script needs the admin's login)
+    # terminal 2 (the admin's login deletes the test user and its data at the end)
     E2E_ADMIN_USERNAME=<admin> E2E_ADMIN_PASSWORD=<password> python evaluation/e2e_live.py --base http://127.0.0.1:8000
 
 The server needs ADMIN_USERNAME and ADMIN_PASSWORD. The script reads the admin's login only from these two environment variables, so that the
-password is not on the command line; over the internet use it only with https. It approves its own test user and deletes it at the end.
+password is not on the command line; over the internet use it only with https. It deletes its test user and the user's data at the end.
 
-What it does, through the real HTTP API: language list and statuses, register + login, language detection, entity recognition and
-translation for one sentence per language, save / list / export an annotation, and a full document job (upload, analyze, poll).
+What it does, through the real HTTP API: language list and statuses, register + login of a normal account (works at once with Annotator,
+upload, export and a daily limit; no admin portal), language detection, entity recognition and translation for one sentence per language,
+sentiment (English and Hindi), the AI-assistance status, save / list / export an annotation, and a full document job (upload, analyze, poll).
+Hinglish to English needs Azure (or an LLM provider): the offline models cannot read Hindi in English letters, so that line fails on an
+offline-only server.
 The sentences were written for this check (one per language, with names the model should find); they are a smoke test, not an accuracy test:
 "found" lists which expected names came back, so a miss is visible, but accuracy figures come from evaluation/RESULTS.md.
 """
@@ -104,11 +107,16 @@ def run_checks(args, B, c, log, user, user_url, admin):
     tok = requests.post(f"{B}/api/auth/login", json={"username": user, "password": "password123"}, timeout=30).json().get("access_token")
     H = {"Authorization": f"Bearer {tok}"}
     c.add("login", bool(tok))
-    r = requests.post(f"{B}/api/ner", json={"text": "Alice met Bob.", "lang": "en"}, headers=H, timeout=60)
-    c.add("a new account can do nothing yet", r.status_code == 403, str(r.status_code))
-    r = requests.patch(f"{user_url}/access", json={"access_policy": "annotator", "access_extras": ["documents.upload", "export.use"]},
-                       headers=admin, timeout=30)
-    c.add("the admin approves the account", r.ok, str(r.status_code))
+    # since PR #30 (D16) a normal account works at once: Annotator with upload and export, and a daily limit
+    r = requests.post(f"{B}/api/ner", json={"text": "Alice met Bob.", "lang": "en"}, headers=H, timeout=120)
+    c.add("a new normal account works at once", r.status_code == 200, str(r.status_code))
+    me = requests.get(f"{B}/api/auth/me", headers=H, timeout=30)
+    m = me.json() if me.ok else {}
+    c.add("normal account: Annotator with upload and export, daily limit",
+          m.get("access_policy") == "annotator" and {"documents.upload", "export.use"} <= set(m.get("access_extras") or []) and bool(m.get("daily_usage")),
+          f"{m.get('access_policy')} {m.get('access_extras')} daily {m.get('daily_usage')}")
+    r = requests.get(f"{B}/api/admin/overview", headers=H, timeout=30)
+    c.add("a normal account cannot open the admin portal", r.status_code == 403, str(r.status_code))
 
     log["samples"] = []
     for lang, text, expected in SAMPLES:
@@ -135,6 +143,16 @@ def run_checks(args, B, c, log, user, user_url, admin):
                   f"{out.get('provider', '')}: {str(out.get('translated_text', out.get('error')))[:110]}; {1000 * (time.perf_counter() - t3):.0f} ms")
             entry["translation"] = out
         log["samples"].append(entry)
+
+    # sentiment (PR #40) and the AI-assistance status (PR #43; "available" depends on the server's key and LLM_ASSIST)
+    for lang, txt in (("en", "The food was delicious. The service was terrible."), ("hi", "यह फ़ोन बहुत अच्छा है।")):
+        r = requests.post(f"{B}/api/sentiment", json={"text": txt, "lang": lang}, headers=H, timeout=300)
+        d = r.json() if r.ok else {}
+        c.add(f"sentiment {lang}", r.ok and bool(d.get("sentences")),
+              f"{r.status_code}; overall {(d.get('overall') or {}).get('label')}, mixed {(d.get('overall') or {}).get('mixed')}, "
+              f"sentences {[x.get('label') for x in d.get('sentences', [])]}, model {d.get('model')}")
+    r = requests.get(f"{B}/api/llm/status", headers=H, timeout=30)
+    c.add("AI-assistance status", r.ok and "available" in r.json(), r.text[:120])
 
     # save, list, export one Hindi annotation
     text = SAMPLES[0][1]
