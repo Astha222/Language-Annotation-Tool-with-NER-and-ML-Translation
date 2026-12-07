@@ -168,5 +168,7 @@ def export_jsonl(annotations: List[Dict[str, Any]]) -> str:
         ents = a.get("ner_tags") or []
         lng = a.get("source_lang") or "en"
         obj = annotation_to_jsonl_dict(txt, ents, lng)
+        if a.get("sentiment"):
+            obj["sentiment"] = a["sentiment"]          # overall + per-sentence labels (character offsets into "text")
         lines.append(json.dumps(obj, ensure_ascii=False))
     return "\n".join(lines) + ("\n" if lines else "")

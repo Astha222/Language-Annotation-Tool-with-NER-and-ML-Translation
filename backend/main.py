@@ -27,6 +27,7 @@ import result_cache
 import language_status
 import training_export
 import access_policy
+import sentiment
 
 # --- Load Environment Variables ---
 load_dotenv()
@@ -647,7 +648,7 @@ ner_collection = mongo_db["ner_tags"]
 # Model preloading: load and warm the models once, at startup
 # -------------------------------------------------------
 # Without this the first user request pays the whole model-loading cost (about 15 s for the English NER model).
-# PRELOAD_MODELS is a comma-separated list: ner_en, ner_hi, ner_multi, mt:<src>-<tgt> (e.g. mt:en-hi). "none" turns it off.
+# PRELOAD_MODELS is a comma-separated list: ner_en, ner_hi, ner_multi, sentiment, mt:<src>-<tgt> (e.g. mt:en-hi). "none" turns it off.
 # At most NER_MAX_MODELS (default 2) NER models stay loaded, so do not preload more NER models than that.
 MODEL_STATUS: dict = {}
 
@@ -677,6 +678,8 @@ def _warm_up(name: str):
         run_ner("Appel de mise en route pour Rahul Sharma à Paris.", "fr")
     elif name == "ner_hi":
         run_ner("राहुल शर्मा कल दिल्ली जा रहा है।", "hi")
+    elif name == "sentiment":
+        sentiment.analyze("Warm up call. It works well.", "en")
     elif name.startswith("mt:") and "-" in name[3:]:
         src, tgt = name[3:].split("-", 1)
         local_translator.translate(src, tgt, "Warm up call.")
@@ -1328,6 +1331,7 @@ class AnnotationCreate(BaseModel):
     original_text:   str
     translated_text: Optional[str] = None
     ner_tags:        Optional[str] = None
+    sentiment:       Optional[str] = None      # JSON from POST /api/sentiment, possibly corrected by hand (sentiment.validate_stored)
     source_lang:     Optional[str] = "en"
     target_lang:     Optional[str] = "fr"
     source_name:     Optional[str] = None
@@ -1336,6 +1340,7 @@ class AnnotationUpdate(BaseModel):
     original_text:   Optional[str] = None
     translated_text: Optional[str] = None
     ner_tags:        Optional[str] = None
+    sentiment:       Optional[str] = None      # "" or "null" removes it
     source_lang:     Optional[str] = None
     target_lang:     Optional[str] = None
     checked:         Optional[List[List[int]]] = None   # the parts of the text a person has checked: [[start, end], ...]
@@ -1345,6 +1350,7 @@ class AnnotationResponse(BaseModel):
     original_text:   str
     translated_text: Optional[str] = None
     ner_tags:        Optional[str] = None
+    sentiment:       Optional[str] = None
     source_lang:     Optional[str] = "en"
     target_lang:     Optional[str] = "fr"
     source_name:     Optional[str] = None
@@ -1965,6 +1971,7 @@ def _build_response(row: AnnotationDB, mongo_doc, clip: bool = False) -> Annotat
         original_text   = original,
         translated_text = translated,
         ner_tags        = json.dumps(tags) if tags else None,
+        sentiment       = _sentiment_json(mongo_doc),
         source_lang     = row.source_lang or "en",
         target_lang     = row.target_lang or "fr",
         source_name     = row.source_name,
@@ -2014,13 +2021,21 @@ def _checked_percent(text: str, spans: list) -> int:
 
 def _mongo_changes(row, update) -> dict:
     """The Mongo update for an edit of a saved annotation (PUT or PATCH). New entities replace the old ones; a changed text drops
-    the layout and the checked ranges (their places belonged to the old text); checked ranges (PUT only) are validated and merged."""
+    the layout, the checked ranges and the sentiment (their places belonged to the old text) unless a new sentiment is sent; checked ranges
+    (PUT only) are validated and merged."""
     changes: dict = {"$set": {}, "$unset": {}}
     if update.ner_tags is not None:
         changes["$set"]["ner_tags"] = _parse_ner_tags(update.ner_tags)
     final_text = update.original_text if update.original_text is not None else (row.original_text or "")
     if final_text != (row.original_text or ""):
-        changes["$unset"] = {"layout_json": "", "checked": "", "checked_percent": ""}
+        changes["$unset"] = {"layout_json": "", "checked": "", "checked_percent": "", "sentiment": ""}   # sentiment offsets belong to the old text
+    if getattr(update, "sentiment", None) is not None:      # a new (or corrected) sentiment; "" or "null" removes it
+        value = _parse_sentiment(update.sentiment, final_text)
+        if value:
+            changes["$set"]["sentiment"] = value
+            changes["$unset"].pop("sentiment", None)
+        else:
+            changes["$unset"]["sentiment"] = ""
     checked = getattr(update, "checked", None)
     if checked is not None:
         spans = _valid_checked(checked, len(final_text))
@@ -2031,7 +2046,8 @@ def _mongo_changes(row, update) -> dict:
 
 
 def _store_annotation(db: Session, user_id: int, original: str, translated: Optional[str], ner_tags: list,
-                      src: str, tgt: str, source_name: Optional[str] = None, mongo_text: bool = True, layout: Optional[dict] = None):
+                      src: str, tgt: str, source_name: Optional[str] = None, mongo_text: bool = True, layout: Optional[dict] = None,
+                      sentiment_result: Optional[dict] = None):
     """Write the SQL row and its Mongo NER doc so that both exist or neither does."""
     row = AnnotationDB(
         user_id=user_id, original_text=original, translated_text=translated,
@@ -2040,6 +2056,8 @@ def _store_annotation(db: Session, user_id: int, original: str, translated: Opti
     db.add(row)
     db.flush()                       # assigns row.id without committing
     mongo_doc = {"annotation_id": row.id, "user_id": user_id, "ner_tags": ner_tags}
+    if sentiment_result:
+        mongo_doc["sentiment"] = sentiment_result
     if mongo_text:
         mongo_doc["original_text"] = original
     if layout:
@@ -2068,6 +2086,22 @@ def _mongo_docs(ids: List[int]) -> dict:
     except PyMongoError as e:
         logger.error(f"MongoDB read failed: {e}")
         raise HTTPException(status_code=503, detail="NER store unavailable.")
+
+def _sentiment_json(mongo_doc) -> Optional[str]:
+    value = mongo_doc.get("sentiment") if mongo_doc else None
+    return json.dumps(value, ensure_ascii=False) if value else None
+
+def _parse_sentiment(raw: Optional[str], text: Optional[str]) -> Optional[dict]:
+    """A sentiment result sent by the client, checked; None for empty / "null". Sentence offsets must lie inside the text."""
+    if raw is None or not str(raw).strip() or str(raw).strip() == "null":
+        return None
+    try:
+        clean = sentiment.validate_stored(raw)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if text is not None and any(s["end"] > len(text) for s in clean["sentences"]):
+        raise HTTPException(status_code=400, detail="A sentiment sentence lies outside the text.")
+    return clean
 
 def _parse_ner_tags(raw: Optional[str]) -> list:
     if not raw:
@@ -2110,7 +2144,17 @@ def health_models():
             "ner_routes": _NER_REGISTRY.describe(INDIC_NER_LANGS),   # which model each language uses (from ner_models.json + settings)
             "ner_onnx": {k: "/".join(v) for k, v in _ner_onnx_used.items() if k in _ner_pipelines},   # loaded models that run from an ONNX build
             "ner_fallbacks": dict(_ner_fallbacks),                   # primary -> fallback, only while a primary could not be loaded
+            "sentiment_loaded": sentiment.loaded(),
+            "sentiment_routes": _sentiment_route(),
             "translation_loaded": local_translator.loaded_engines()}
+
+def _sentiment_route() -> dict:
+    """Which sentiment model each route uses (sentiment_models.json + SENTIMENT_MODEL)."""
+    try:
+        reg = sentiment.registry()
+        return {lang: sentiment.model_for(lang if lang != "*" else None, reg)["name"] for lang in reg.get("routes", {})}
+    except Exception as e:
+        return {"error": f"not configured: {e}"}
 
 # ── Auth ────────────────────────────────────────────────
 
@@ -2262,6 +2306,36 @@ def perform_ner(req: TextRequest, current_user: UserDB = Depends(require_permiss
         if started:
             _log_activity(user_id, username, "ner", ok=ok, source_lang=lang, chars=chars)
 
+# ── Sentiment ───────────────────────────────────────────
+
+@app.post("/api/sentiment")
+def perform_sentiment(req: TextRequest, current_user: UserDB = Depends(require_permission("sentiment.run"))):
+    """Positive / neutral / negative for the whole text and for each sentence (sentiment.py). Counted like one NER analysis."""
+    t_start = time.perf_counter()
+    user_id, username, chars = current_user.id, current_user.username, len(req.text)
+    charged = started = ok = False
+    lang = None
+    try:
+        _check_length(req.text)
+        charged = _reserve_usage(current_user, 1, chars)
+        started = True
+        lang = normalize_lang(req.lang) if req.lang and req.lang != "auto" else (detect_language(req.text) or "en")
+        result = sentiment.analyze(req.text, lang)
+        logger.info(f"[TIMING] Sentiment completed in {time.perf_counter() - t_start:.3f}s lang='{lang}' chars={chars} "
+                    f"sentences={len(result['sentences'])} overall={result['overall']['label']}")
+        ok = True
+        return {**result, "lang": lang}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Sentiment error: {type(e).__name__}: {str(e)[:300]}")
+        raise HTTPException(status_code=500, detail="Sentiment analysis failed.")
+    finally:
+        if charged and not ok:
+            _refund_usage(user_id, 1, chars)
+        if started:
+            _log_activity(user_id, username, "sentiment", ok=ok, source_lang=lang, chars=chars)
+
 # ── Translation ──────────────────────────────────────────
 
 @app.post("/api/translate")
@@ -2319,12 +2393,14 @@ def save_annotation(
     current_user: UserDB = Depends(require_permission("annotations.save")),
 ):
     ner_tags = _parse_ner_tags(annotation.ner_tags)   # validate before touching any DB
+    sentiment_result = _parse_sentiment(annotation.sentiment, annotation.original_text)
     user_id, username = current_user.id, current_user.username
     taken = _reserve_save(current_user)
     try:
         row, mongo_doc = _store_annotation(
             db, user_id, annotation.original_text, annotation.translated_text, ner_tags,
             annotation.source_lang or "en", annotation.target_lang or "fr", annotation.source_name,
+            sentiment_result=sentiment_result,
         )
     except Exception:
         if taken:
@@ -2465,6 +2541,7 @@ def export_annotations(
             "target_lang":     row.target_lang,
             "source_name":     row.source_name,
             "ner_tags":        mongo_doc["ner_tags"] if mongo_doc and mongo_doc.get("ner_tags") else [],
+            "sentiment":       mongo_doc.get("sentiment") if mongo_doc else None,
         })
 
     fmt = (format or "").lower().strip()
@@ -2538,6 +2615,7 @@ class AnnotationPatch(BaseModel):
     original_text:   Optional[str] = None
     translated_text: Optional[str] = None
     ner_tags:        Optional[str] = None
+    sentiment:       Optional[str] = None      # "" or "null" removes it
     source_lang:     Optional[str] = None       # patch_annotation reads these two; without them every edit failed
     target_lang:     Optional[str] = None
     checked:         Optional[List[List[int]]] = None   # as in PUT: the parts of the text marked as checked
@@ -2552,6 +2630,7 @@ def _build_review_response(row: AnnotationDB, mongo_doc) -> dict:
         "target_lang":    row.target_lang or "fr",
         "source_name":    row.source_name,
         "ner_tags":       json.dumps(tags[:LIST_MAX_ENTITIES]) if tags else None,
+        "sentiment":      _sentiment_json(mongo_doc),
         "review_status":  getattr(row, "review_status", None) or "pending",
         "review_notes":   getattr(row, "review_notes", None),
         "reviewed_by":    getattr(row, "reviewed_by", None),

@@ -33,6 +33,7 @@ os.environ.update({
     "PRELOAD_MODELS": "none",              # tests must never load a real model at startup
     "RESULT_CACHE_PATH": "off",            # tests must not read or write a real cache file
     "NER_MODEL_EN": "", "NER_MODEL_HI": "", "NER_MODEL_MULTI": "", "NER_MODELS_FILE": "",   # tests check the bundled model registry, not a developer's overrides
+    "SENTIMENT_MODEL": "", "SENTIMENT_MODELS_FILE": "",
 })
 
 import pytest  # noqa: E402
@@ -112,6 +113,25 @@ def fake_ner_pipeline(batch, batch_size=8):
     return outputs
 
 
+POSITIVE_WORDS = {"good", "great", "love", "excellent", "happy", "अच्छा"}
+NEGATIVE_WORDS = {"bad", "terrible", "hate", "awful", "sad", "बुरा"}
+
+
+class FakeSentimentClassifier:
+    """Stand-in for the sentiment model: counts a few positive and negative words. Records every batch it is given."""
+    def __init__(self):
+        self.calls = []
+
+    def classify(self, texts, batch=16):
+        self.calls.append(list(texts))
+        out = []
+        for t in texts:
+            words = set(re.findall(r"\w+", t.lower()))
+            pos, neg = len(words & POSITIVE_WORDS), len(words & NEGATIVE_WORDS)
+            out.append([0.8, 0.1, 0.1] if neg > pos else [0.1, 0.1, 0.8] if pos > neg else [0.1, 0.8, 0.1])
+        return out
+
+
 @pytest.fixture(scope="session")
 def main_module():
     import main
@@ -138,6 +158,8 @@ def isolated(main_module, monkeypatch, tmp_path, tmp_path_factory):
     # never the real folder of shared files; not inside tmp_path, which some tests expect to stay empty
     monkeypatch.setattr(m, "FILE_DIR", tmp_path_factory.mktemp("shared_files"))
     monkeypatch.setattr(m, "_ner_pipelines", {m.NER_MODEL_EN: fake_ner_pipeline, m.NER_MODEL_MULTI: fake_ner_pipeline, m.NER_MODEL_HI: fake_ner_pipeline})
+    fake_sentiment = FakeSentimentClassifier()
+    monkeypatch.setattr(m.sentiment, "get_classifier", lambda entry: fake_sentiment)
     for name in m._blocked_until:
         m._blocked_until[name] = 0.0
     _stop_job_threads(m)
