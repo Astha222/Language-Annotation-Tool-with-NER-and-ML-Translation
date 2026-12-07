@@ -9,6 +9,7 @@ import { BACKEND_URL } from '../config';
 import { LANGUAGE_NAMES } from '../utils/languages';
 import EntityEditor, { SaveWhat } from '../components/EntityEditor';
 import DocumentEditor from '../components/DocumentEditor';
+import { useAiAssist } from '../utils/llmAssist';
 import { EditEntity, Span, allPlaced, placeEntities, forSaving } from '../utils/entityEdit';
 
 const NER_COLORS: Record<string, { bg: string; text: string; label: string }> = {
@@ -84,6 +85,7 @@ function NerBadges({ nerJson }: { nerJson: string | null }) {
 
 export default function ReviewScreen() {
   const { token, can } = useAuth();
+  const ai = useAiAssist(token);
   const authHeaders = () => ({ headers: { Authorization: `Bearer ${token}` } });
 
   const [items, setItems]           = useState<ReviewItem[]>([]);
@@ -489,6 +491,7 @@ export default function ReviewScreen() {
                       editable
                       onSave={saveCorrect}
                       onTagSentence={can('ner.run') ? tagSentence : undefined}
+                      ai={can('ner.run') ? ai : undefined}
                       onDirtyChange={setCorrectDirty}
                     />
                     <Text style={styles.editHint}>Saving resets the review status to Pending; approve the entry when it is right.</Text>

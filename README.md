@@ -233,12 +233,42 @@ that fails is skipped for a while.
 | `local` - open-source models | Good for the 11 Indian languages (IndicTrans2, close to Azure); acceptable for European languages (Marian); weaker for Arabic, Chinese, Japanese | About 30-60 characters/second on a laptop CPU | Free, unlimited | **Text stays on your machine** |
 | `google` - unofficial endpoint | Good | Fast until throttled | Rate-limited, unofficial: use at your own risk | Text is sent to Google |
 | `mymemory` | Fair | Slow | About 5,000 characters/day | Text is sent to MyMemory |
+| `gemini` - Google Gemini (LLM) | Not yet measured in our tests | Depends on the model and the rate limit | `GEMINI_API_KEY`; Google AI Studio has a free tier with lower rate limits | Text is sent to Google; **on the free tier Google may use it to improve its products and people may read it** |
+| `claude` - Anthropic Claude (LLM) | Not yet measured in our tests | Depends on the model | `ANTHROPIC_API_KEY`; paid per token, no free tier | Text is sent to Anthropic; API data is not used for training by default |
 
 The default `azure,local` uses Azure when you set a key and quietly falls back to the offline models otherwise. For a fully
 offline setup use `TRANSLATION_PROVIDERS=local`. Offline translation between English and the 11 Indian languages (Hindi, Marathi,
 Bengali, Assamese, Odia, Punjabi, Gujarati, Tamil, Telugu, Kannada, Malayalam) uses the MIT-licensed IndicTrans2 distilled models,
 one per direction for all 11 (about 0.9 GB each); they ship their own Python code, so the exact reviewed commits are pinned
 (see [SECURITY.md](SECURITY.md)). Set `LOCAL_INDICTRANS=0` to refuse that (Hindi then uses Marian; the other Indian languages need Azure).
+
+## Large language models (optional): Gemini and Claude
+
+Nothing here is used unless you add a key to `backend/.env`; without one the tool works as before. `backend/llm_provider.py`
+asks the model for JSON that must match a schema, and finds every entity it returns in the text, so entities get exact character
+offsets like those of the NER models.
+
+| Setting | Meaning |
+|---|---|
+| `GEMINI_API_KEY` | Key from [Google AI Studio](https://aistudio.google.com) ("Get API key"). The free tier needs no card, but it has lower rate limits, and Google may use the text and answers to improve its products: do not send sensitive or personal data on it. |
+| `GEMINI_MODEL` | Default `gemini-3.5-flash-lite` (on the free tier when this was written) |
+| `ANTHROPIC_API_KEY` | Key from the Claude Console (paid; no free tier) |
+| `CLAUDE_MODEL` | Default `claude-opus-5-5`; `claude-haiku-5-5` is the cheapest Claude model |
+| `LLM_PROVIDERS` | Which configured LLM is used first for entities and suggestions; default `gemini,claude` |
+| `LLM_TIMEOUT` | Seconds per request; default 60 |
+| `LLM_ASSIST` | Who sees "AI Tag" and "Ask AI" in the correction editor: `off`, `admins` (default: owner and co-admins) or `all` (every account that may run NER; counted in its daily or rental limit) |
+
+What they are used for:
+
+* **Translation:** add `gemini` or `claude` to `TRANSLATION_PROVIDERS`, for example `azure,gemini,local`.
+* **Correction editor:** "AI Tag" replaces the entities of the current line, sentence, row or cell with the LLM's; "Ask AI" lists
+  suggested corrections (add, change type, remove) with a reason, and the person accepts or skips each one (Undo works as usual).
+* **Measuring entity recognition:** `python evaluation/run_all.py --models "app,gemini=llm:gemini" --datasets wnut2017 --n 200`
+  scores the LLM on the same test sets and with the same code as our models (see `evaluation/llm_adapter.py`). The sentences go
+  in batches of 16 per request, and rate limits are waited out.
+
+`GET /health/models` shows under `llm` which LLMs have a key and which model they use (never the key itself). Never put a key in
+the frontend or in Vercel: it would be visible to every visitor.
 
 ## Documents
 
@@ -287,7 +317,7 @@ Accuracy depends on the language, domain and quality of the source text. Spot-ch
 ## Project layout
 
 ```
-backend/      FastAPI app, text extraction, offline translation, Azure client, tests
+backend/      FastAPI app, text extraction, offline translation, Azure and LLM clients, tests
 frontend/     Expo / React Native (web) app
 evaluation/   benchmark scripts and recorded results
 ```

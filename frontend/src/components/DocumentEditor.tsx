@@ -7,6 +7,7 @@ import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'rea
 import axios from 'axios';
 import { BACKEND_URL } from '../config';
 import EntityEditor, { SaveWhat } from './EntityEditor';
+import { useAiAssist } from '../utils/llmAssist';
 import { EditEntity, Span, placeEntities } from '../utils/entityEdit';
 import {
   Layout, Mode, MODE_NAMES, UNIT_NAMES, modesFor, lineSegments, sentenceSegments, rowSegments, tableColumns, columnSegments, isSpreadsheetName,
@@ -31,6 +32,7 @@ export default function DocumentEditor({ annotationId, token, editable, readOnly
   const [error, setError] = useState('');
   const [mode, setMode] = useState<Mode>('line');
   const [column, setColumn] = useState('');
+  const ai = useAiAssist(editable ? token : null);
   const [current, setCurrent] = useState<EditEntity[]>([]);          // the editor's entities, for units that follow entities
 
   const auth = { headers: { Authorization: `Bearer ${token}` } };
@@ -122,6 +124,8 @@ export default function DocumentEditor({ annotationId, token, editable, readOnly
           onChange={setCurrent}
           onDirtyChange={onDirtyChange}
           onTagSentence={onTagSentence ? (piece) => onTagSentence(piece, data.lang) : undefined}
+          ai={ai}
+          lang={data.lang}
         />
       )}
     </View>

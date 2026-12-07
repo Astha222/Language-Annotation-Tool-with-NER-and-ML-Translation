@@ -26,6 +26,8 @@ os.environ.update({
     "AZURE_TRANSLATOR_REGION": "",
     "AZURE_TRANSLATOR_ENDPOINT": "",
     "MYMEMORY_EMAIL": "",
+    "GEMINI_API_KEY": "", "ANTHROPIC_API_KEY": "", "GEMINI_MODEL": "", "CLAUDE_MODEL": "",   # tests must never call a real LLM
+    "LLM_PROVIDERS": "gemini,claude",
     "CORS_ORIGINS": "http://localhost:8081",
     "ADMIN_USERNAME": "", "ADMIN_PASSWORD": "", "ADMIN_EMAIL": "",   # no admin account from a developer's .env
     # Most tests were written for "every new account waits for approval" and no daily limit; test_account_types.py turns both on

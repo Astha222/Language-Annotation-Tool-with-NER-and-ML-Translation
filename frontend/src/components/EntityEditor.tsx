@@ -12,6 +12,7 @@ import {
   clearSpan, replaceSpan, forSaving, normalizeLabel,
 } from '../utils/entityEdit';
 import { Segment, mergeSpans, addSpan, removeSpan, isChecked } from '../utils/docSegments';
+import { AiAssist, AiSuggestion } from '../utils/llmAssist';
 
 // The same colours as the rest of the app (HomeScreen NER_COLORS) for the five built-in tags.
 const BASE_LABELS: { key: string; name: string; bg: string; fg: string }[] = [
@@ -49,13 +50,15 @@ interface Props {
   segments?: Segment[];                                // units to step through instead of sentences (they may change while open)
   unitName?: string;                                   // what one unit is called: sentence (default), line, row, cell
   initialChecked?: Span[];                             // given: units can be marked as checked (saved with onSave at once)
+  ai?: AiAssist;                                       // given: "AI Tag" and "Ask AI" (an LLM on the server)
+  lang?: string;
 }
 
 const titleCase = (s: string) => s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, ' ');
 const pointer = Platform.OS === 'web' ? ({ cursor: 'pointer' } as any) : null;
 
 export default function EntityEditor({ text, initialEntities, editable, readOnlyNote, onSave, onTagSentence, onChange, onDirtyChange,
-  segments, unitName = 'sentence', initialChecked }: Props) {
+  segments, unitName = 'sentence', initialChecked, ai, lang }: Props) {
   const [ents, setEnts] = useState<EditEntity[]>(() => placeEntities(text, initialEntities));
   const [savedJson, setSavedJson] = useState(() => JSON.stringify(placeEntities(text, initialEntities)));
   const [past, setPast] = useState<EditEntity[][]>([]);
@@ -85,7 +88,8 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
   const [customLabels, setCustomLabels] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
   const [newLabel, setNewLabel] = useState('');
-  const [busy, setBusy] = useState<'' | 'save' | 'tag'>('');
+  const [busy, setBusy] = useState<'' | 'save' | 'tag' | 'ai'>('');
+  const [aiTips, setAiTips] = useState<(AiSuggestion & { base: number })[] | null>(null);
   const [notice, setNotice] = useState<{ msg: string; type: 'ok' | 'err' | 'info' } | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -201,6 +205,47 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
     } catch (err: any) {
       say(err?.response?.data?.detail || 'Tagging the sentence failed', 'err');
     } finally { setBusy(''); }
+  };
+
+  useEffect(() => { setAiTips(null); }, [sentence?.start, sentence?.end]);
+
+  const aiTag = async () => {
+    if (!ai || busy) return;
+    setBusy('ai'); setAiTips(null);
+    try {
+      const fresh = await ai.tag(text.slice(sentence.start, sentence.end), lang);
+      const next = replaceSpan(text, ents, sentence, fresh);
+      commit(next);
+      const found = next.filter((e) => e.start >= sentence.start && e.end <= sentence.end).length;
+      say(`${ai.label} tagged ${found} entit${found === 1 ? 'y' : 'ies'} in this ${unit} (Undo brings back your tags).`, 'ok');
+    } catch (err: any) {
+      say(err?.response?.data?.detail || 'AI tagging failed', 'err');
+    } finally { setBusy(''); }
+  };
+
+  const askAi = async () => {
+    if (!ai || busy) return;
+    setBusy('ai'); setAiTips(null);
+    try {
+      const here = ents.filter((e) => e.start >= sentence.start && e.end <= sentence.end)
+        .map((e) => ({ start: e.start - sentence.start, end: e.end - sentence.start, entity_group: e.entity_group }));
+      const tips = await ai.review(text.slice(sentence.start, sentence.end), here, lang);
+      setAiTips(tips.map((t) => ({ ...t, base: sentence.start })));
+      say(tips.length ? `${ai.label} has ${tips.length} suggestion${tips.length === 1 ? '' : 's'} for this ${unit}.` : `${ai.label} found nothing to correct in this ${unit}.`, 'ok');
+    } catch (err: any) {
+      say(err?.response?.data?.detail || 'Asking the AI failed', 'err');
+    } finally { setBusy(''); }
+  };
+
+  const applyTip = (k: number) => {
+    if (!aiTips) return;
+    const t = aiTips[k];
+    const a = t.base + t.start, b = t.base + t.end;
+    const i = ents.findIndex((e) => e.start === a && e.end === b);
+    if (t.action === 'add') commit(addEntity(text, ents, a, b, t.label));
+    else if (i >= 0) commit(t.action === 'relabel' ? relabelEntity(ents, i, t.label) : removeEntity(ents, i));
+    else say('That entity has changed meanwhile; the suggestion was skipped.');
+    setAiTips(aiTips.filter((_, j) => j !== k));
   };
 
   // Save the entities and the checked parts. Returns false when saving failed.
@@ -430,9 +475,26 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
           {toolBtn('◀ Previous', () => go(-1), { disabled: idx === 0 })}
           {toolBtn('Next ▶', () => go(1), { disabled: idx >= sentences.length - 1 })}
           {editable && onTagSentence ? toolBtn(busy === 'tag' ? 'Tagging…' : `Tag ${Unit}`, tagSentence, { disabled: !!busy, kind: 'green' }) : null}
+          {editable && ai ? toolBtn(busy === 'ai' ? 'Asking AI…' : `AI Tag ${Unit}`, aiTag, { disabled: !!busy, kind: 'green' }) : null}
+          {editable && ai ? toolBtn('Ask AI', askAi, { disabled: !!busy }) : null}
           {editable && onSave ? toolBtn(busy === 'save' ? 'Saving…' : 'Save', save, { disabled: !!busy || !dirty, kind: 'blue' }) : null}
         </View>
       </View>
+      {editable && ai && (aiTips || busy === 'ai') ? (
+        <View style={styles.aiBox}>
+          <Text style={styles.aiNote}>{ai.notice} Suggestions can be wrong: accept only what is right.</Text>
+          {(aiTips || []).map((t, k) => (
+            <View key={`${t.action}-${t.start}-${k}`} style={styles.aiRow}>
+              <Text style={styles.aiText}>
+                {t.action === 'add' ? `Add "${t.word}" as ${t.label}` : t.action === 'relabel' ? `Change "${t.word}" to ${t.label}` : `Remove "${t.word}" (${t.label})`}
+                {t.reason ? `  ·  ${t.reason}` : ''}
+              </Text>
+              {toolBtn('Accept', () => applyTip(k), { kind: 'green' })}
+              {toolBtn('Skip', () => setAiTips(aiTips!.filter((_, j) => j !== k)))}
+            </View>
+          ))}
+        </View>
+      ) : null}
       {tracking ? (
         <View style={styles.checkRow}>
           {editable && onSave ? (
@@ -501,6 +563,10 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
 }
 
 const styles = StyleSheet.create({
+  aiBox: { borderWidth: 1, borderColor: '#c4b5fd', backgroundColor: '#faf5ff', borderRadius: 8, padding: 8, marginTop: 8, gap: 6 },
+  aiNote: { fontSize: 11, color: '#6b21a8' },
+  aiRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  aiText: { fontSize: 13, color: '#1f2937', flexShrink: 1, minWidth: 200 },
   statusRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 8 },
   sentenceCount: { fontSize: 12, fontWeight: '700', color: '#fff', backgroundColor: '#6b7280', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 },
   countChecked: { backgroundColor: '#16a34a' },
