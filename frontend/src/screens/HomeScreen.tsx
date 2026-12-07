@@ -17,6 +17,7 @@ import { EditEntity, allPlaced } from '../utils/entityEdit';
 import SentimentPanel from '../components/SentimentPanel';
 import { SentimentResult, sentimentSummary, parseSentiment } from '../utils/sentiment';
 import { isSpreadsheetName } from '../utils/docSegments';
+import { AUTO, useTranslationEngines, shortLabel, engineHint } from '../utils/translationEngine';
 
 import { BACKEND_URL } from '../config';
 
@@ -117,6 +118,7 @@ const EXPORT_OPTIONS: { key: string; label: string }[] = [
 export default function HomeScreen() {
   const { token, can } = useAuth();
   const ai = useAiAssist(token);
+  const engines = useTranslationEngines(token);
   const canNer = can('ner.run');
   const canTranslate = can('translate.run');
   const canSentiment = can('sentiment.run');
@@ -172,6 +174,7 @@ export default function HomeScreen() {
   const [nerSummary, setNerSummary]             = useState<{ total: number; unique: number } | null>(null);
   const [resultNote, setResultNote]             = useState('');
   const [engineNote, setEngineNote]             = useState('');   // which translator produced the output
+  const [engineFallback, setEngineFallback]     = useState('');   // set when the chosen engine did not do (all of) the work
   const [jobWarnings, setJobWarnings]           = useState<string[]>([]);
   const jobIdRef = useRef('');
   const pollRef  = useRef({ stop: false });
@@ -212,7 +215,7 @@ export default function HomeScreen() {
 
   const resetResults = () => {
     setNerResults([]); setTranslationResult(''); setDetectedLang(''); setSaved(false); setSavedId(null);
-    setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote('');
+    setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote(''); setEngineFallback('');
     setNerRan(false); setTransRan(false); setEditorSeed(null); setDocEditing(false); setDocDirty(false); setSentimentResult(null);
   };
 
@@ -400,6 +403,7 @@ export default function HomeScreen() {
       const preview: string = res.translated_preview || '';
       setTranslationResult(preview);
       setEngineNote((res.translation_engines || []).join(' + '));
+      setEngineFallback(res.translation_fallback_note || '');
       setTransRan(true);
       if (res.translated_chars > preview.length) {
         setResultNote(
@@ -426,7 +430,7 @@ export default function HomeScreen() {
       setNerRan(false);
       setTranslationResult('');
       setResultNote('');
-      setEngineNote('');
+      setEngineNote(''); setEngineFallback('');
       setTransRan(false);
     } else if (mode === 'translate') {
       if (!targetLang) {
@@ -436,7 +440,7 @@ export default function HomeScreen() {
       setTransLoading(true);
       setTranslationResult('');
       setResultNote('');
-      setEngineNote('');
+      setEngineNote(''); setEngineFallback('');
       setTransRan(false);
       setNerResults([]);
       setNerSummary(null);
@@ -452,7 +456,7 @@ export default function HomeScreen() {
       setNerRan(false);
       setTranslationResult('');
       setResultNote('');
-      setEngineNote('');
+      setEngineNote(''); setEngineFallback('');
       setTransRan(false);
     }
     setJob({ status: 'queued', stage: 'Starting', progress: 0 });
@@ -462,7 +466,7 @@ export default function HomeScreen() {
     try {
       const start = await axios.post(
         `${BACKEND_URL}/api/documents/${doc.doc_id}/analyze`,
-        { source_lang: sourceLang, target_lang: targetLang, mode }, authHeaders(),
+        { source_lang: sourceLang, target_lang: targetLang, mode, engine: engines.choice }, authHeaders(),
       );
       const jobId: string = start.data.job_id;
       jobIdRef.current = jobId;
@@ -532,16 +536,18 @@ export default function HomeScreen() {
     return nerRes.data.entities || [];
   };
 
-  const executeTranslate = async (text: string, srcLang: string, tgtLang: string): Promise<{ translatedText: string; provider: string }> => {
+  const executeTranslate = async (text: string, srcLang: string, tgtLang: string): Promise<{ translatedText: string; provider: string; fallbackNote: string }> => {
     startStep('Translating…');
     const transRes = await axios.post(`${BACKEND_URL}/api/translate`, {
       text,
       source_lang: srcLang,
       target_lang: tgtLang,
+      engine: engines.choice,
     }, authHeaders());
     return {
       translatedText: transRes.data.translated_text ?? '',
       provider: transRes.data.provider || '',
+      fallbackNote: transRes.data.fallback_note || '',
     };
   };
 
@@ -589,7 +595,7 @@ export default function HomeScreen() {
 
     setTranslationResult('');
     setTransRan(false);
-    setEngineNote('');
+    setEngineNote(''); setEngineFallback('');
 
     setNerLoading(true);
     setNerResults([]); setNerSummary(null); setJobWarnings([]);
@@ -689,13 +695,14 @@ export default function HomeScreen() {
     setNerRan(false);
 
     setTransLoading(true);
-    setTranslationResult(''); setResultNote(''); setEngineNote(''); setJobWarnings([]);
+    setTranslationResult(''); setResultNote(''); setEngineNote(''); setEngineFallback(''); setJobWarnings([]);
     startStep('Translating…');
 
     try {
       const srcLang = await resolveSourceLanguage(inputText);
-      const { translatedText, provider } = await executeTranslate(inputText, srcLang, targetLang);
+      const { translatedText, provider, fallbackNote } = await executeTranslate(inputText, srcLang, targetLang);
       setEngineNote(provider);
+      setEngineFallback(fallbackNote);
       setTranslationResult(translatedText);
       setTransRan(true);
       lastAnalyzedText.current = inputText;
@@ -737,7 +744,7 @@ export default function HomeScreen() {
 
     setBothLoading(true);
     setNerResults([]); setNerSummary(null); setJobWarnings([]);
-    setTranslationResult(''); setResultNote(''); setEngineNote('');
+    setTranslationResult(''); setResultNote(''); setEngineNote(''); setEngineFallback('');
     startStep('Analyzing & Translating…');
 
     try {
@@ -768,6 +775,7 @@ export default function HomeScreen() {
       if (transOutcome.status === 'fulfilled') {
         translatedText = transOutcome.value.translatedText;
         setEngineNote(transOutcome.value.provider);
+        setEngineFallback(transOutcome.value.fallbackNote);
         setTranslationResult(translatedText);
         setTransRan(true);
         transSuccess = true;
@@ -1071,6 +1079,30 @@ export default function HomeScreen() {
             </View>
           </ScrollView>
 
+          {/* Translation engine: shown when there is a real choice (two or more engines this account may use) */}
+          {canTranslate && engines.options.length >= 2 ? (
+            <>
+              <Text style={styles.langSectionLabel}>Translation engine</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.langScroll}>
+                <View style={styles.langRow}>
+                  {[{ name: AUTO, text: 'Automatic' }, ...engines.options.map((o) => ({ name: o.name, text: shortLabel(o) }))].map((o) => (
+                    <TouchableOpacity
+                      key={o.name}
+                      style={[styles.langChip, engines.choice === o.name && styles.langChipActive]}
+                      onPress={() => engines.setChoice(o.name)}
+                      disabled={loading}
+                      accessibilityLabel={`Translation engine: ${o.text}`}
+                    >
+                      <Text style={[styles.langChipText, engines.choice === o.name && styles.langChipTextActive]}>{o.text}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </ScrollView>
+              {engineHint(engines.choice, engines.options, engines.automatic)
+                ? <Text style={styles.engineHint}>{engineHint(engines.choice, engines.options, engines.automatic)}</Text> : null}
+            </>
+          ) : null}
+
           {(() => {
             const noteSource = sourceLang === 'auto' ? detectedLang : sourceLang;
             const note = [languageNote(langTable, noteSource, 'source'), languageNote(langTable, targetLang, 'target')].filter(Boolean).join(' ');
@@ -1264,6 +1296,7 @@ export default function HomeScreen() {
                 <Text style={styles.translationText}>{translationResult}</Text>
               </View>
               {engineNote ? <Text style={styles.resultNote}>{`Translated with: ${engineNote}`}</Text> : null}
+              {engineFallback ? <Text style={styles.langNote}>{engineFallback}</Text> : null}
               {resultNote ? <Text style={styles.resultNote}>{resultNote}</Text> : null}
               {saved ? <Text style={styles.savedBadge}>Saved to database</Text> : null}
             </View>
@@ -1810,6 +1843,7 @@ const styles = StyleSheet.create({
   progressCancel: { fontSize: 12, color: '#ec4899', fontWeight: '700' },
 
   resultNote: { fontSize: 12, color: '#6b7280', marginTop: 8, lineHeight: 17 },
+  engineHint: { fontSize: 12, color: '#6b7280', lineHeight: 17, marginTop: -4, marginBottom: 10 },
   warningBox: { backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fde68a', borderRadius: 8, padding: 10, marginBottom: 14 },
   warningBoxText: { fontSize: 12, color: '#92400e', lineHeight: 18 },
   nerCount: { fontSize: 11, color: '#374151', fontWeight: '700', marginRight: 8 },

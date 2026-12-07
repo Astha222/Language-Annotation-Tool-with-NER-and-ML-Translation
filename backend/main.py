@@ -382,6 +382,7 @@ class JobDB(Base):
     charged_chars    = Column(Integer, default=0)
     shared_file_id   = Column(Integer, nullable=True)         # set when the job analyses a file the admin shared
     task_assignment_id = Column(Integer, nullable=True)       # set when the job is a user's work on a task
+    engine      = Column(String(16), nullable=True)       # translation engine the user chose (None = automatic)
     created     = Column(Float)
     updated     = Column(Float)
 
@@ -401,6 +402,7 @@ _JOB_COLUMN_MIGRATIONS = [
     ("charged_chars",    "INTEGER DEFAULT 0"),
     ("shared_file_id",   "INTEGER"),
     ("task_assignment_id", "INTEGER"),
+    ("engine",             "VARCHAR(16)"),
 ]
 _USER_COLUMN_MIGRATIONS = [
     ("role",               "VARCHAR(20) DEFAULT 'user'"),
@@ -1327,6 +1329,7 @@ class TranslationRequest(BaseModel):
     text: str
     source_lang: str = "en"
     target_lang: str = "fr"
+    engine: Optional[str] = None      # "auto"/None = the server's order; else one of KNOWN_PROVIDERS, tried first
 
 class AnnotationCreate(BaseModel):
     original_text:   str
@@ -1505,10 +1508,14 @@ LOCAL_FAILURE_COOLDOWN = 120    # e.g. a model could not be downloaded: do not r
 
 ROMAN_HINDI = "hi-Latn"        # Azure's code for Hindi written in English letters
 
-def _provider_order() -> List[str]:
+def _provider_order(engine: Optional[str] = None) -> List[str]:
+    """Providers in the order they are tried. An engine the user chose goes first; the others stay as fallback."""
     raw   = os.getenv("TRANSLATION_PROVIDERS", "azure,local")
-    order = [n for n in (x.strip().lower() for x in raw.split(",")) if n in KNOWN_PROVIDERS]
-    return order or ["local"]
+    order = [n for n in (x.strip().lower() for x in raw.split(",")) if n in KNOWN_PROVIDERS] or ["local"]
+    order = list(dict.fromkeys(order))
+    if engine in KNOWN_PROVIDERS:
+        order = [engine] + [n for n in order if n != engine]
+    return order
 
 def _provider_ready(name: str, src: str, tgt: str) -> bool:
     if name == "azure":
@@ -1521,11 +1528,11 @@ def _provider_ready(name: str, src: str, tgt: str) -> bool:
         return llm_provider.is_configured(name) and _provider_ok(name)
     return src != ROMAN_HINDI                              # mymemory (it has no code for Hindi in English letters)
 
-def _first_ready(src: str, tgt: str) -> Optional[str]:
-    return next((n for n in _provider_order() if _provider_ready(n, src, tgt)), None)
+def _first_ready(src: str, tgt: str, engine: Optional[str] = None) -> Optional[str]:
+    return next((n for n in _provider_order(engine) if _provider_ready(n, src, tgt)), None)
 
-def _chunk_chars(src: str, tgt: str) -> int:
-    first = _first_ready(src, tgt)
+def _chunk_chars(src: str, tgt: str, engine: Optional[str] = None) -> int:
+    first = _first_ready(src, tgt, engine)
     return {"azure": AZURE_CHUNK_CHARS, "google": AZURE_CHUNK_CHARS, "local": LOCAL_CHUNK_CHARS,
             "gemini": LLM_CHUNK_CHARS, "claude": LLM_CHUNK_CHARS}.get(first, TRANSLATE_CHUNK_CHARS)
 
@@ -1623,13 +1630,13 @@ def _try_llm(name: str, src: str, tgt: str, text: str, cancelled, patient: bool 
 _TRY = {"azure": _try_azure, "local": _try_local, "google": _try_google, "mymemory": _try_mymemory,
         "gemini": lambda *a, **k: _try_llm("gemini", *a, **k), "claude": lambda *a, **k: _try_llm("claude", *a, **k)}
 
-def _translate_piece(src: str, tgt: str, text: str, cancelled=lambda: False, patient: bool = False) -> tuple:
-    """Try the configured providers in order. Returns (translation, provider) or (None, None)."""
+def _translate_piece(src: str, tgt: str, text: str, cancelled=lambda: False, patient: bool = False, engine: Optional[str] = None) -> tuple:
+    """Try the configured providers in order (a chosen engine first). Returns (translation, provider) or (None, None)."""
     if src == "hi" and hinglish.is_romanized_hindi(text):
         # Azure given from=hi returns Hindi typed in English letters UNCHANGED (tested 2026-11-18: no translation, no error); from=hi-Latn translates it.
         # The offline model and MyMemory cannot read it, so they are skipped for such text; Google falls back to auto-detection.
         src = ROMAN_HINDI
-    preferred = _first_ready(src, tgt)
+    preferred = _first_ready(src, tgt, engine)
     # Only a result from the preferred provider is cached, so a temporary outage never leaves a fallback translation behind.
     key = result_cache.make_key("mt", preferred, src, tgt, text, os.getenv("LOCAL_MT_BEAMS", "2"),
                                 os.getenv("LOCAL_MT_JA_MODEL", ""),
@@ -1638,7 +1645,7 @@ def _translate_piece(src: str, tgt: str, text: str, cancelled=lambda: False, pat
         hit = result_cache.get_json(key)
         if hit:
             return hit["text"], hit["provider"]
-    for name in _provider_order():
+    for name in _provider_order(engine):
         if cancelled():
             break
         out = _TRY[name](src, tgt, text, cancelled, patient)
@@ -1656,21 +1663,22 @@ def _no_provider_message(src: str, tgt: str) -> str:
                 f"Add an Azure key to backend/.env (see check_translation.py) to translate it.")
     return base + " Check the server log."
 
-def perform_translation(src: str, tgt: str, text: str, used: Optional[list] = None) -> str:
-    """Translate text of any length. `used`, if given, receives the names of the providers that did the work."""
+def perform_translation(src: str, tgt: str, text: str, used: Optional[list] = None, engine: Optional[str] = None) -> str:
+    """Translate text of any length. `used`, if given, receives the names of the providers that did the work.
+    `engine` (optional) is tried first; the other providers stay as fallback."""
     if src == tgt:
         return text
     out = []
-    for _, chunk in chunk_text(text, _chunk_chars(src, tgt)):
+    for _, chunk in chunk_text(text, _chunk_chars(src, tgt, engine)):
         core = chunk.strip()
         if not core:
             continue
         if not any(ch.isalpha() for ch in core):
             out.append(chunk)
             continue
-        translated, name = _translate_piece(src, tgt, core, patient=False)
+        translated, name = _translate_piece(src, tgt, core, patient=False, engine=engine)
         if translated is None:
-            logger.error(f"No translation provider succeeded for {src}->{tgt} (order: {_provider_order()})")
+            logger.error(f"No translation provider succeeded for {src}->{tgt} (order: {_provider_order(engine)})")
             raise HTTPException(status_code=502, detail=_no_provider_message(src, tgt))
         out.append(translated + (chunk[len(chunk.rstrip()):] or " "))
         if used is not None and name not in used:
@@ -2477,6 +2485,61 @@ def llm_assist_review(req: LLMReviewRequest, current_user: UserDB = Depends(requ
                        lambda name, code: {"suggestions": llm_provider.review(req.text, req.entities, code, provider=name)})
 
 # ── Translation ──────────────────────────────────────────
+# A user may choose the engine (the picker next to Translate). The chosen engine is tried first and the others stay as fallback,
+# so a busy or failing engine never stops the translation. Gemini and Claude send the text to an outside company, so who may
+# choose them follows the same rule as AI assistance (LLM_ASSIST: off / admins / all).
+
+def _engine_set_up(name: str) -> bool:
+    """True when the server can use this engine at all (a key is set or the models are installed); a short outage does not count."""
+    if name == "azure":
+        return azure_translator.is_configured()
+    if name == "local":
+        return local_translator.is_available()
+    if name in llm_provider.KNOWN:
+        return llm_provider.is_configured(name)
+    return name in _provider_order()              # google / mymemory need no key: offered only when the admin listed them
+
+
+def _may_choose_engine(user: UserDB, name: str) -> bool:
+    if name not in llm_provider.KNOWN:
+        return True
+    mode = _llm_assist_mode()
+    return mode == "all" or (mode == "admins" and _can_use_admin_portal(user))
+
+
+def _engine_choices(user: UserDB) -> List[str]:
+    """Engines this account may choose: the automatic order first, then the other known engines that are set up."""
+    names = list(dict.fromkeys(_provider_order() + list(KNOWN_PROVIDERS)))
+    return [n for n in names if _engine_set_up(n) and _may_choose_engine(user, n)]
+
+
+def _chosen_engine(user: UserDB, engine: Optional[str]) -> Optional[str]:
+    """Check a requested engine. None or "auto" = the server's order (TRANSLATION_PROVIDERS)."""
+    name = (engine or "").strip().lower()
+    if name in ("", "auto"):
+        return None
+    if name not in KNOWN_PROVIDERS or not _engine_set_up(name):
+        raise HTTPException(status_code=400, detail=f"The translation engine '{name[:20]}' is not set up on this server. Choose Automatic or another engine.")
+    if not _may_choose_engine(user, name):
+        raise HTTPException(status_code=403, detail=f"Your account may not choose {PROVIDER_LABELS[name]}. Ask the admin, or choose Automatic.")
+    return name
+
+
+def _fallback_note(engine: Optional[str], used: List[str]) -> Optional[str]:
+    """When the chosen engine did not do (all of) the work, say so: the "Translated with" line must never claim it did."""
+    if not engine or not used or used == [engine]:
+        return None
+    if engine not in used:
+        return f"{PROVIDER_LABELS[engine]} could not translate this text (not available or busy), so the next engine was used."
+    return f"{PROVIDER_LABELS[engine]} could not translate every part, so the next engine did the rest."
+
+
+@app.get("/api/translation-engines")
+def translation_engines(current_user: UserDB = Depends(require_permission("translate.run"))):
+    """What the engine picker offers this account. "automatic" is the server's own order (what Automatic tries)."""
+    return {"automatic": [PROVIDER_LABELS[n] for n in _provider_order() if _engine_set_up(n)],
+            "engines": [{"name": n, "label": PROVIDER_LABELS[n], "notice": LLM_NOTICES.get(n)} for n in _engine_choices(current_user)]}
+
 
 @app.post("/api/translate")
 def translate(req: TranslationRequest, current_user: UserDB = Depends(require_permission("translate.run"))):
@@ -2486,6 +2549,7 @@ def translate(req: TranslationRequest, current_user: UserDB = Depends(require_pe
     src_norm = tgt_norm = None
     try:
         _check_length(req.text)
+        engine = _chosen_engine(current_user, req.engine)
         charged = _reserve_usage(current_user, 1, chars)
         started = True
         t_detect = 0.0
@@ -2500,11 +2564,11 @@ def translate(req: TranslationRequest, current_user: UserDB = Depends(require_pe
         tgt_norm = normalize_lang(req.target_lang)
         used: list = []
         t_i0 = time.perf_counter()
-        translated = perform_translation(src_norm, tgt_norm, req.text, used)
+        translated = perform_translation(src_norm, tgt_norm, req.text, used, engine)
         t_infer = time.perf_counter() - t_i0
         t_total = time.perf_counter() - t_start
 
-        provider_name = PROVIDER_LABELS.get(used[0], used[0]) if used else "unknown"
+        provider_name = ", ".join(PROVIDER_LABELS.get(n, n) for n in used) if used else "unknown"
         logger.info(
             f"[TIMING] Translation completed in {t_total:.3f}s "
             f"(lang_detect: {t_detect:.3f}s, inference: {t_infer:.3f}s) "
@@ -2512,7 +2576,8 @@ def translate(req: TranslationRequest, current_user: UserDB = Depends(require_pe
         )
         ok = True
         translated_something = bool(used)               # nothing is translated (or counted) when both languages are the same
-        return {"translated_text": translated, "provider": provider_name}
+        return {"translated_text": translated, "provider": provider_name, "engine": engine or "auto",
+                "fallback_note": _fallback_note(engine, used)}
     except HTTPException:
         raise
     except Exception as e:
@@ -2901,6 +2966,7 @@ class DocumentAnalyzeRequest(BaseModel):
     source_lang: str = "auto"
     target_lang: Optional[str] = "fr"
     mode: Optional[str] = "both"  # "ner", "translate", "both"
+    engine: Optional[str] = None  # translation engine to try first (see /api/translation-engines); None = automatic
 
 def _purge_old():
     cutoff = time.time() - DOC_TTL_SECONDS
@@ -2929,7 +2995,7 @@ MAX_JOB_ATTEMPTS = 2                # a job interrupted by a restart is restarte
 JOB_SAVE_INTERVAL = 2.0             # seconds between progress writes (status changes are always written at once)
 _JOB_FIELDS = ("id", "user_id", "doc_id", "filename", "source_lang", "target_lang", "mode", "status", "stage", "progress", "error",
                "warnings", "result", "attempts", "created", "charged_analyses", "charged_chars", "shared_file_id",
-               "task_assignment_id")
+               "task_assignment_id", "engine")
 
 def _job_access_problem(user_id: int, mode: str, shared_file_id: Optional[int] = None, task_assignment_id: Optional[int] = None) -> Optional[str]:
     """Why this user may not run a document job now, or None. A job runs in the background, long after the request was checked."""
@@ -3011,7 +3077,7 @@ def _job_from_row(row: JobDB) -> dict:
             "error": row.error, "warnings": json.loads(row.warnings or "[]"), "result": json.loads(row.result) if row.result else None,
             "attempts": row.attempts or 1, "created": row.created or time.time(), "cancel": False,
             "charged_analyses": row.charged_analyses or 0, "charged_chars": row.charged_chars or 0, "shared_file_id": row.shared_file_id,
-            "task_assignment_id": row.task_assignment_id}
+            "task_assignment_id": row.task_assignment_id, "engine": row.engine}
 
 def recover_jobs() -> dict:
     """At startup: jobs that were queued or running when the server stopped are restarted once from their saved document;
@@ -3196,16 +3262,16 @@ def delete_document(doc_id: str, current_user: UserDB = Depends(require_permissi
 
 # ── background job ──────────────────────────────────────
 
-def _translate_doc_chunk(src: str, tgt: str, chunk: str, cancelled) -> tuple:
+def _translate_doc_chunk(src: str, tgt: str, chunk: str, cancelled, engine: Optional[str] = None) -> tuple:
     """Translate one chunk. Returns (text, status, provider) with status ok|skipped|failed.
 
-    Providers are tried in TRANSLATION_PROVIDERS order, waiting out throttling. A chunk that cannot be translated
+    Providers are tried in TRANSLATION_PROVIDERS order (an engine the user chose first), waiting out throttling. A chunk that cannot be translated
     keeps its original text so one bad request never loses the document.
     """
     core = chunk.strip()
     if not core or not any(ch.isalpha() for ch in core):
         return chunk, "skipped", None
-    out, name = _translate_piece(src, tgt, core, cancelled, patient=True)
+    out, name = _translate_piece(src, tgt, core, cancelled, patient=True, engine=engine)
     if out is None:
         if not cancelled():
             logger.error("Chunk could not be translated by any provider")
@@ -3275,6 +3341,7 @@ def _run_document_job(job_id: str):
                           ref_id=annotation_id if annotation_id is not None else job_id)
 
     mode = job.get("mode", "both")
+    engine = job.get("engine")
     run_ner_flag = mode in ("ner", "both")
     run_tr_flag  = mode in ("translate", "both")
 
@@ -3325,9 +3392,9 @@ def _run_document_job(job_id: str):
         # translation (network-bound) runs in a thread pool while NER (CPU-bound) runs here
         futures = []
         if translate_on["v"]:
-            tr_chunks = chunk_text(text, _chunk_chars(src, tgt))
+            tr_chunks = chunk_text(text, _chunk_chars(src, tgt, engine))
             counters["tr"] = (0, len(tr_chunks))
-            local_first = _first_ready(src, tgt) == "local"
+            local_first = _first_ready(src, tgt, engine) == "local"
             weight_tr["v"] = 0.85 if local_first else 0.5          # local models take far longer than NER
             pool = ThreadPoolExecutor(max_workers=1 if local_first else TRANSLATE_WORKERS)
 
@@ -3337,7 +3404,7 @@ def _run_document_job(job_id: str):
                 refresh()
 
             for _, c in tr_chunks:
-                f = pool.submit(_translate_doc_chunk, src, tgt, c, cancelled)
+                f = pool.submit(_translate_doc_chunk, src, tgt, c, cancelled, engine)
                 f.add_done_callback(on_done)
                 futures.append(f)
 
@@ -3411,6 +3478,7 @@ def _run_document_job(job_id: str):
             "original_chars":   len(text),
             "translated_chars": len(translated) if translated else 0,
             "translation_engines": [PROVIDER_LABELS.get(e, e) for e in engines],
+            "translation_fallback_note": _fallback_note(engine, engines),
             "translated_preview": (translated or "")[:RESULT_PREVIEW_CHARS],
             "entity_total":     len(entities),
             "entity_unique":    len(summary),
@@ -3471,6 +3539,7 @@ def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: Docu
     if mode in ("translate", "both") and not target_lang:
         raise HTTPException(status_code=400, detail="Choose a target language for translation.")
     _check_permissions(current_user, *{"ner": ("ner.run",), "translate": ("translate.run",)}.get(mode, ("ner.run", "translate.run")))
+    engine = _chosen_engine(current_user, getattr(req, "engine", None)) if mode != "ner" else None
     doc_chars = int(meta.get("chars") or 0)
     parts = 2 if mode == "both" else 1              # entities and translation count as one analysis each
     with JOBS_LOCK:
@@ -3483,6 +3552,7 @@ def _start_document_job(current_user: UserDB, doc_id: str, meta: dict, req: Docu
             "status": "queued", "stage": "Queued", "progress": 0.0, "cancel": False,
             "error": None, "warnings": [], "result": None, "created": time.time(), "attempts": 1,
             "charged_analyses": 0, "charged_chars": 0, "shared_file_id": shared_file_id, "task_assignment_id": task_assignment_id,
+            "engine": engine,
         }
     try:
         if _reserve_usage(current_user, parts, parts * doc_chars):
