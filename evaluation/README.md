@@ -31,7 +31,13 @@ python evaluation/eval_ner.py --datasets conll2003,wnut2017,btc,fin,wikiann --mo
 
 # translation quality of each provider, English -> Hindi
 python evaluation/eval_translation.py --langs hi --providers local,azure --n 60
+
+# a large language model (needs GEMINI_API_KEY or ANTHROPIC_API_KEY in backend/.env; see the main README)
+python evaluation/run_all.py --models "app,gemini=llm:gemini" --datasets wnut2017,conll2003 --n 200
+python evaluation/eval_translation.py --langs hi,ja --providers local,gemini --n 30
 ```
+
+An LLM gives no confidence score (every entity counts as 1.0) and returns words, not positions: `llm_adapter.py` finds each word in its sentence and prints how many it could not find. On Gemini's free tier the rate limit is waited out for NER; for translation a limited request counts as a failed segment, so keep `--n` small.
 
 Run `--help` on either script for every option. Expect a few minutes per language; large NER models and the local
 translation models are slow on a CPU.

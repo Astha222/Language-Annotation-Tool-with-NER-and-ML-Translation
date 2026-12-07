@@ -28,6 +28,8 @@ const ACTION_LABELS: Record<string, string> = {
   'document.ner': 'Document: NER',
   'document.translate': 'Document: translation',
   'document.both': 'Document: NER + translation',
+  'llm.ner': 'AI entities (Gemini / Claude)',
+  'llm.review': 'AI suggestions (Gemini / Claude)',
   'admin.access': 'Admin changed the access',
   'admin.create_user': 'Admin created the account',
   'admin.update_user': 'Admin changed the account',

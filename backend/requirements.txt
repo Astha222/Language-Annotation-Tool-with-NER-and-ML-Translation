@@ -45,3 +45,7 @@ python-pptx>=0.6.23
 
 # --- optional cloud translators (only used if enabled in TRANSLATION_PROVIDERS)
 deep-translator>=1.11
+
+# --- optional large language models (only used when GEMINI_API_KEY / ANTHROPIC_API_KEY is set; see llm_provider.py)
+google-genai>=3.7,<4
+anthropic>=2.17,<3

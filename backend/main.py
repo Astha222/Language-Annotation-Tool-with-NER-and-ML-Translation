@@ -27,6 +27,7 @@ import result_cache
 import language_status
 import training_export
 import access_policy
+import llm_provider
 import sentiment
 
 # --- Load Environment Variables ---
@@ -1442,7 +1443,9 @@ _google_next_slot   = 0.0
 GOOGLE_COOLDOWN_SECONDS = 90
 AZURE_THROTTLE_COOLDOWN = 15       # seconds; Azure recovers quickly once the send rate drops
 AZURE_AUTH_COOLDOWN     = 600      # wrong key/region or free quota used up: do not hammer it
-_blocked_until = {"azure": 0.0, "google": 0.0, "local": 0.0}
+LLM_AUTH_COOLDOWN       = 600      # an LLM key was refused
+LLM_LIMIT_COOLDOWN      = 60       # an LLM rate limit or (free-tier) quota was reached
+_blocked_until = {"azure": 0.0, "google": 0.0, "local": 0.0, "gemini": 0.0, "claude": 0.0}
 
 def _provider_ok(name: str) -> bool:
     return time.monotonic() >= _blocked_until[name]
@@ -1484,15 +1487,19 @@ def _google_translate(src: str, tgt: str, text: str) -> str:
 # ── translation providers ───────────────────────────────────────────────
 # TRANSLATION_PROVIDERS is an ordered, comma-separated list. Default "azure,local": Azure when a key is configured,
 # otherwise (or when Azure fails) the offline open-source models. "google" (an unofficial scraper) and "mymemory"
-# (a rate-limited free API) are available but must be opted into.
-KNOWN_PROVIDERS = ("azure", "local", "google", "mymemory")
+# (a rate-limited free API) are available but must be opted into. "gemini" and "claude" are large language models
+# (llm_provider.py); they need GEMINI_API_KEY / ANTHROPIC_API_KEY and are skipped without one.
+KNOWN_PROVIDERS = ("azure", "local", "google", "mymemory", "gemini", "claude")
 PROVIDER_LABELS = {
     "azure":    "Azure Translator",
     "local":    "Local open-source models (offline)",
     "google":   "Google Translate (unofficial)",
     "mymemory": "MyMemory",
+    "gemini":   "Google Gemini (LLM)",
+    "claude":   "Anthropic Claude (LLM)",
 }
 AZURE_CHUNK_CHARS      = 4500   # Azure accepts 50,000 per request; larger chunks mean fewer calls and better context
+LLM_CHUNK_CHARS        = 3000   # one LLM request per piece; the answer must fit in its output limit
 LOCAL_CHUNK_CHARS      = 1200   # local models are slow: small chunks keep progress and Cancel responsive
 LOCAL_FAILURE_COOLDOWN = 120    # e.g. a model could not be downloaded: do not retry on every chunk
 
@@ -1510,6 +1517,8 @@ def _provider_ready(name: str, src: str, tgt: str) -> bool:
         return local_translator.is_available() and local_translator.supports(src, tgt) and _provider_ok("local")
     if name == "google":
         return _provider_ok("google")
+    if name in llm_provider.KNOWN:
+        return llm_provider.is_configured(name) and _provider_ok(name)
     return src != ROMAN_HINDI                              # mymemory (it has no code for Hindi in English letters)
 
 def _first_ready(src: str, tgt: str) -> Optional[str]:
@@ -1517,7 +1526,8 @@ def _first_ready(src: str, tgt: str) -> Optional[str]:
 
 def _chunk_chars(src: str, tgt: str) -> int:
     first = _first_ready(src, tgt)
-    return {"azure": AZURE_CHUNK_CHARS, "google": AZURE_CHUNK_CHARS, "local": LOCAL_CHUNK_CHARS}.get(first, TRANSLATE_CHUNK_CHARS)
+    return {"azure": AZURE_CHUNK_CHARS, "google": AZURE_CHUNK_CHARS, "local": LOCAL_CHUNK_CHARS,
+            "gemini": LLM_CHUNK_CHARS, "claude": LLM_CHUNK_CHARS}.get(first, TRANSLATE_CHUNK_CHARS)
 
 # Each _try_* returns the translation, or None meaning "use the next provider".
 # patient=True (background documents) retries and waits out throttling; False (a user waiting) fails over quickly.
@@ -1585,7 +1595,33 @@ def _try_mymemory(src: str, tgt: str, text: str, cancelled, patient: bool = True
         logger.warning(f"MyMemory failed: {str(e)[:160]}")
         return None
 
-_TRY = {"azure": _try_azure, "local": _try_local, "google": _try_google, "mymemory": _try_mymemory}
+def _try_llm(name: str, src: str, tgt: str, text: str, cancelled, patient: bool = True) -> Optional[str]:
+    if not _provider_ready(name, src, tgt):
+        return None
+    for attempt in range(3 if patient else 1):
+        if cancelled():
+            return None
+        try:
+            return llm_provider.translate(src, tgt, text, provider=name)
+        except llm_provider.LLMAuthError as e:
+            _block_provider(name, LLM_AUTH_COOLDOWN)
+            logger.error(f"{name} rejected the request ({e}); skipping it for {LLM_AUTH_COOLDOWN}s")
+            return None
+        except llm_provider.LLMRateLimited as e:
+            if not patient or attempt == 2:
+                _block_provider(name, LLM_LIMIT_COOLDOWN)
+                logger.warning(f"{name}: {e}; trying the next provider")
+                return None
+            logger.warning(f"{name}: {e} (attempt {attempt + 1}); waiting")
+            _sleep_unless_cancelled(20.0 * (attempt + 1), cancelled)
+        except llm_provider.LLMError as e:
+            logger.warning(f"{name} failed (attempt {attempt + 1}): {str(e)[:160]}")
+            if patient:
+                _sleep_unless_cancelled(2.0 * (attempt + 1), cancelled)
+    return None
+
+_TRY = {"azure": _try_azure, "local": _try_local, "google": _try_google, "mymemory": _try_mymemory,
+        "gemini": lambda *a, **k: _try_llm("gemini", *a, **k), "claude": lambda *a, **k: _try_llm("claude", *a, **k)}
 
 def _translate_piece(src: str, tgt: str, text: str, cancelled=lambda: False, patient: bool = False) -> tuple:
     """Try the configured providers in order. Returns (translation, provider) or (None, None)."""
@@ -1596,7 +1632,8 @@ def _translate_piece(src: str, tgt: str, text: str, cancelled=lambda: False, pat
     preferred = _first_ready(src, tgt)
     # Only a result from the preferred provider is cached, so a temporary outage never leaves a fallback translation behind.
     key = result_cache.make_key("mt", preferred, src, tgt, text, os.getenv("LOCAL_MT_BEAMS", "2"),
-                                os.getenv("LOCAL_MT_JA_MODEL", "")) if preferred else None
+                                os.getenv("LOCAL_MT_JA_MODEL", ""),
+                                llm_provider.model_name(preferred) if preferred in llm_provider.KNOWN else "") if preferred else None
     if key:
         hit = result_cache.get_json(key)
         if hit:
@@ -1641,8 +1678,16 @@ def perform_translation(src: str, tgt: str, text: str, used: Optional[list] = No
     logger.info(f"Translation ok: {src}->{tgt} via {used}")
     return "".join(out).strip()
 
-logger.info("Translation providers (in order): " + ", ".join(
-    f"{n}{'' if (n != 'azure' or azure_translator.is_configured()) else ' [no key set]'}" for n in _provider_order()))
+def _provider_note(n: str) -> str:
+    if n == "azure" and not azure_translator.is_configured():
+        return " [no key set]"
+    if n in llm_provider.KNOWN:
+        return f" ({llm_provider.model_name(n)})" if llm_provider.is_configured(n) else " [no key set]"
+    return ""
+
+logger.info("Translation providers (in order): " + ", ".join(f"{n}{_provider_note(n)}" for n in _provider_order()))
+if llm_provider.configured():
+    logger.info("LLMs set up: " + ", ".join(f"{n} ({llm_provider.model_name(n)})" for n in llm_provider.configured()))
 
 # -------------------------------------------------------
 # NER  (lazy-loaded BERT)
@@ -2146,7 +2191,8 @@ def health_models():
             "ner_fallbacks": dict(_ner_fallbacks),                   # primary -> fallback, only while a primary could not be loaded
             "sentiment_loaded": sentiment.loaded(),
             "sentiment_routes": _sentiment_route(),
-            "translation_loaded": local_translator.loaded_engines()}
+            "translation_loaded": local_translator.loaded_engines(),
+            "llm": llm_provider.status()}                            # which LLMs have a key (never the key itself)
 
 def _sentiment_route() -> dict:
     """Which sentiment model each route uses (sentiment_models.json + SENTIMENT_MODEL)."""
@@ -2335,6 +2381,100 @@ def perform_sentiment(req: TextRequest, current_user: UserDB = Depends(require_p
             _refund_usage(user_id, 1, chars)
         if started:
             _log_activity(user_id, username, "sentiment", ok=ok, source_lang=lang, chars=chars)
+
+# ── AI assistance (Gemini / Claude): entities and suggestions for one piece of text ──
+# The correction editor sends one line, sentence, row or cell at a time. Who may use it is set by LLM_ASSIST:
+#   off      nobody
+#   admins   the owner and co-admins (default: on Gemini's free tier the text may be used by Google, so users' texts are not sent)
+#   all      every account that may run NER (normal accounts count it in their daily limit, rented IDs in their rental)
+LLM_ASSIST_MAX_CHARS = 4000
+LLM_DEFAULT_LABELS = ("PER", "ORG", "LOC", "MISC", "DATE")
+LLM_NOTICES = {
+    "gemini": "The text is sent to Google Gemini. On the free tier Google may use it to improve its products; do not send personal or confidential text.",
+    "claude": "The text is sent to Anthropic Claude.",
+}
+
+
+def _llm_assist_mode() -> str:
+    mode = os.getenv("LLM_ASSIST", "admins").strip().lower()
+    return mode if mode in ("off", "admins", "all") else "off"
+
+
+def _llm_assist_provider(user: UserDB) -> Optional[str]:
+    """The LLM this account may use for assistance, or None."""
+    name, mode = llm_provider.first_configured(), _llm_assist_mode()
+    if not name or mode == "off" or (mode == "admins" and not _can_use_admin_portal(user)):
+        return None
+    return name
+
+
+class LLMTagRequest(BaseModel):
+    text: str
+    lang: Optional[str] = None
+    labels: Optional[List[str]] = None
+
+
+class LLMReviewRequest(BaseModel):
+    text: str
+    lang: Optional[str] = None
+    entities: List[dict] = []
+
+
+@app.get("/api/llm/status")
+def llm_assist_status(current_user: UserDB = Depends(require_permission("ner.run"))):
+    name = _llm_assist_provider(current_user)
+    if not name:
+        return {"available": False, "reason": "not set up" if not llm_provider.configured() else "not allowed for this account"}
+    return {"available": True, "provider": name, "label": llm_provider.LABELS[name], "model": llm_provider.model_name(name),
+            "notice": LLM_NOTICES[name], "max_chars": LLM_ASSIST_MAX_CHARS}
+
+
+def _llm_assist(current_user: UserDB, text: str, lang: Optional[str], action: str, work):
+    """Shared checks for the assistance routes: who may, how much text, usage, errors, activity log."""
+    name = _llm_assist_provider(current_user)
+    if not name:
+        raise HTTPException(status_code=403, detail="AI assistance is not available for this account.")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="There is no text to send.")
+    if len(text) > LLM_ASSIST_MAX_CHARS:
+        raise HTTPException(status_code=400, detail=f"Send at most {LLM_ASSIST_MAX_CHARS:,} characters at a time (one line, sentence or row).")
+    user_id, username, chars = current_user.id, current_user.username, len(text)
+    code = normalize_lang(lang) if lang and lang != "auto" else (detect_language(text) or "en")
+    charged = _reserve_usage(current_user, 1, chars)
+    ok = False
+    try:
+        result = work(name, code)
+        ok = True
+        return {**result, "provider": name, "model": llm_provider.model_name(name)}
+    except llm_provider.LLMRateLimited:
+        raise HTTPException(status_code=429, detail=f"{llm_provider.LABELS[name]} limit reached (on the free tier: requests per minute or per day). Try again later.")
+    except llm_provider.LLMAuthError:
+        logger.error(f"LLM assist: {name} refused the key")
+        raise HTTPException(status_code=503, detail="AI assistance is not available right now (the server's key was refused).")
+    except llm_provider.LLMRefused:
+        raise HTTPException(status_code=422, detail=f"{llm_provider.LABELS[name]} declined this text.")
+    except llm_provider.LLMError as e:
+        logger.warning(f"LLM assist failed: {str(e)[:160]}")
+        raise HTTPException(status_code=502, detail=f"{llm_provider.LABELS[name]} did not answer properly. Try again.")
+    finally:
+        if charged and not ok:
+            _refund_usage(user_id, 1, chars)
+        _log_activity(user_id, username, action, ok=ok, source_lang=code, chars=chars, details=name)
+
+
+@app.post("/api/llm/ner")
+def llm_assist_ner(req: LLMTagRequest, current_user: UserDB = Depends(require_permission("ner.run"))):
+    labels = [l for l in (req.labels or LLM_DEFAULT_LABELS) if l in llm_provider.ENTITY_TYPES] or list(LLM_DEFAULT_LABELS)
+    return _llm_assist(current_user, req.text, req.lang, "llm.ner",
+                       lambda name, code: {"entities": llm_provider.ner(req.text, code, provider=name, labels=labels)})
+
+
+@app.post("/api/llm/review")
+def llm_assist_review(req: LLMReviewRequest, current_user: UserDB = Depends(require_permission("ner.run"))):
+    if len(req.entities) > 500:
+        raise HTTPException(status_code=400, detail="Too many entities.")
+    return _llm_assist(current_user, req.text, req.lang, "llm.review",
+                       lambda name, code: {"suggestions": llm_provider.review(req.text, req.entities, code, provider=name)})
 
 # ── Translation ──────────────────────────────────────────
 

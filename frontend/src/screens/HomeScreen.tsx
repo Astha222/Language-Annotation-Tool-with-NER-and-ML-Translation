@@ -12,6 +12,7 @@ import { entitiesToText } from '../utils/entities';
 import { makeSheet } from '../utils/xlsxSafe';
 import EntityEditor from '../components/EntityEditor';
 import DocumentEditor from '../components/DocumentEditor';
+import { useAiAssist } from '../utils/llmAssist';
 import { EditEntity, allPlaced } from '../utils/entityEdit';
 import SentimentPanel from '../components/SentimentPanel';
 import { SentimentResult, sentimentSummary, parseSentiment } from '../utils/sentiment';
@@ -115,6 +116,7 @@ const EXPORT_OPTIONS: { key: string; label: string }[] = [
 // ── Main Component ─────────────────────────────────────────────
 export default function HomeScreen() {
   const { token, can } = useAuth();
+  const ai = useAiAssist(token);
   const canNer = can('ner.run');
   const canTranslate = can('translate.run');
   const canSentiment = can('sentiment.run');
@@ -1307,6 +1309,7 @@ export default function HomeScreen() {
                 readOnlyNote="Correcting entities needs the permission to edit your own annotations. Ask the admin for it."
                 onSave={saveCorrections}
                 onTagSentence={canNer ? tagOneSentence : undefined}
+                ai={canNer ? ai : undefined}
                 onChange={setNerResults}
               />
             </View>

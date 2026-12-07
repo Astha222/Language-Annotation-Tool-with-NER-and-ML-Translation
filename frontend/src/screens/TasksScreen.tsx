@@ -8,6 +8,7 @@ import { KIND_LABEL } from '../components/AdminTasks';
 import EntityEditor from '../components/EntityEditor';
 import { EditEntity, allPlaced, forSaving, placeEntities } from '../utils/entityEdit';
 import { Mode, MODE_NAMES, UNIT_NAMES, lineSegments, sentenceSegments } from '../utils/docSegments';
+import { useAiAssist } from '../utils/llmAssist';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const PER_PAGE = 30;
@@ -27,6 +28,7 @@ async function readWholeText(id: number, auth: any): Promise<string> {
 
 export default function TasksScreen() {
   const { token, can } = useAuth();
+  const ai = useAiAssist(token);
   const auth = { headers: { Authorization: `Bearer ${token}` } };
   const [tasks, setTasks] = useState<any[] | null>(null);
   const [message, setMessage] = useState<{ text: string; bad?: boolean } | null>(null);
@@ -236,6 +238,8 @@ export default function TasksScreen() {
               unitName={UNIT_NAMES[mode]}
               onSave={open ? saveEntities : undefined}
               onTagSentence={open && can('ner.run') ? tagPiece : undefined}
+              ai={open && can('ner.run') ? ai : undefined}
+              lang={task.task.source_lang || 'auto'}
               onChange={setEntities}
               onDirtyChange={setEntDirty}
             />

@@ -145,6 +145,12 @@ _PIPELINES = {}
 def make_pipeline(app, lang, model):
     if model == "app":
         return app.get_ner_pipeline(lang), app.ner_model_name(lang)
+    if model.startswith("llm:"):                                  # Gemini / Claude through backend/llm_provider.py (needs an API key)
+        key = f"{model}|{lang}"                                   # the prompt names the language, so one adapter per language
+        if key not in _PIPELINES:
+            from llm_adapter import LLMPipeline
+            _PIPELINES[key] = LLMPipeline(model.partition(":")[2], lang)
+        return _PIPELINES[key], _PIPELINES[key].name
     if model.startswith(("gliner:", "otter:")) and model not in _PIPELINES:   # zero-shot models go through an adapter (gliner package / trust_remote_code)
         from gliner_adapter import GlinerPipeline
         kind, _, model_id = model.partition(":")
