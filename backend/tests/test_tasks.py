@@ -214,6 +214,28 @@ def test_entities_must_match_the_task_text(client, admin, task, worker):
     assert _api(client, account, "POST", f"/api/tasks/{aid}/submit", json={"version": 1})["status"] == "submitted"   # "no entities" is an answer
 
 
+def test_editor_corrections_keep_doubt_and_who_made_them(client, admin, task, worker):
+    """What the entity editor on My Tasks saves: placed entities, a model score or a manual mark, and Doubt. The admin sees the same."""
+    account = worker()
+    t = task()
+    _assign(client, admin, t["id"], user_ids=[account.id])
+    aid = _mine(client, account)[t["id"]]["id"]
+    sent = [{"word": "Alice", "entity_group": "PER", "start": 0, "end": 5, "score": 0.98765},             # from the model, unchanged
+            {"word": "Paris", "entity_group": "LOC", "start": 17, "end": 22, "score": 0.41, "doubt": True},   # the person is not sure
+            {"word": "Delhi", "entity_group": "LOC", "start": 50, "end": 55, "manual": True},                # tagged by the person
+            {"word": "Carol", "entity_group": "PER", "start": 41, "end": 46, "doubt": "yes"}]                # only true counts
+    saved = _api(client, account, "PUT", f"/api/tasks/{aid}/draft", json={"version": 0, "entities": sent})
+    assert saved["entities"] == [
+        {"word": "Alice", "entity_group": "PER", "start": 0, "end": 5, "score": 0.9877},
+        {"word": "Paris", "entity_group": "LOC", "start": 17, "end": 22, "score": 0.41, "doubt": True},
+        {"word": "Carol", "entity_group": "PER", "start": 41, "end": 46, "manual": True},
+        {"word": "Delhi", "entity_group": "LOC", "start": 50, "end": 55, "manual": True},
+    ]
+    assert _api(client, account, "POST", f"/api/tasks/{aid}/submit", json={"version": 1})["status"] == "submitted"
+    work = _api(client, admin, "GET", f"/api/admin/task-assignments/{aid}")
+    assert [e.get("doubt", False) for e in work["entities"]] == [False, True, False, False]
+
+
 def test_work_after_the_last_day_is_marked_late(client, main_module, admin, task, worker):
     account = worker()
     t = task(due_on=datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat())

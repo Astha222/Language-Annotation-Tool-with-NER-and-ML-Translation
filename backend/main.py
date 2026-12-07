@@ -4712,6 +4712,8 @@ def _clean_task_entities(text: str, items: list) -> list:
             item["score"] = round(float(score), 4)
         else:
             item["manual"] = True
+        if e.get("doubt") is True:                       # the person is not sure (Doubt in the editor); the admin sees it
+            item["doubt"] = True
         taken.add((start, end))
         out.append(item)
     return sorted(out, key=lambda x: (x["start"], x["end"]))
