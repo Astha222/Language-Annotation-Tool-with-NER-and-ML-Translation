@@ -719,6 +719,22 @@ lxyuan on tweets: polar 0.79 ar, 0.75 de, 0.84 en, 0.78 es, 0.80 fr, 0.67 it, 0.
 Speed (batch 16): lxyuan 50-180 ms/text, clapAI 200-1,400 ms/text. **Decision (owner, 2026-12-07): `en` -> clapAI, every other language -> lxyuan.** Per-language status in
 `backend/sentiment_models.json` (`--measured`): beta = polar >= 0.65 with CI low >= 0.60 on >= 150 texts. Known errors seen: clapAI "The food was great." -> neutral; lxyuan "Terrible service, never again." -> neutral.
 
+### NER: our models vs Google Gemini (2026-12-07; `evaluation/run_all.py` with `llm:gemini`, laptop, free API tier)
+
+Model: `gemini-3.5-flash-lite` through `evaluation/llm_adapter.py` (16 sentences per request, JSON-schema answer, the returned words placed in the sentence in reading order; an LLM gives no score, so every entity counts 1.0).
+First 100 sentences of each test set, strict entity match, 1,000-resample bootstrap 95% CI. Labels compared: PER / ORG / LOC (as for every model in this file).
+
+| dataset | model | sentences | strict P | strict R | strict F1 [95% CI] | partial F1 | PER F1 | ORG F1 | LOC F1 | seconds |
+|---|---|---|---|---|---|---|---|---|---|---|
+| wnut2017 | `distilroberta-ner-english-b-nofin` | 100 | 0.776 | 0.747 | 0.761 [0.675, 0.841] | 0.839 | 0.844 | 0.682 | 0.723 | 10 |
+| wnut2017 | `gemini` | 100 | 0.707 | 0.823 | 0.760 [0.671, 0.843] | 0.830 | 0.812 | 0.704 | 0.750 | 14 |
+| naamapadam (hi) | `indicbert-hi-ner-naamapadam` | 100 | 0.864 | 0.873 | 0.869 [0.820, 0.910] | 0.920 | 0.957 | 0.809 | 0.859 | 17 |
+| naamapadam (hi) | `gemini` | 100 | 0.891 | 0.807 | 0.847 [0.791, 0.897] | 0.901 | 0.885 | 0.787 | 0.864 | 13 |
+
+**Reading:** the intervals overlap almost completely: on these samples Gemini is about as good as our models, not better (English: higher recall, lower precision; Hindi: higher precision, lower recall, weaker on PER).
+One gold entity per test set could not be placed in its source text by the loader and is dropped for both models. n = 100 is small: a difference below about 0.08 cannot be seen. Not measured: the other Indian languages, Claude (no free tier),
+and how stable Gemini's answers are between runs (no temperature setting on the API used). Gemini's free tier may use the sent text to improve Google's products, so only public test data was sent.
+
 ## Caveats
 
 * Small samples: differences under about 0.03 F1 or 2 chrF++ points are noise.
