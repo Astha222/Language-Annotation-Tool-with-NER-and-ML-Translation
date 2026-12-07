@@ -15,7 +15,7 @@ private history, and export everything.
 ## Contents
 
 [Features](#features) · [Requirements](#requirements) · [Quick start](#quick-start) · [Configuration](#configuration) · [Accounts and access](#accounts-and-access) ·
-[Changing or adding an NER model](#changing-or-adding-an-ner-model) · [Deploying](#deploying-backend-on-an-oracle-cloud-vm-frontend-on-vercel) · [Translation providers](#translation-providers) · [Documents](#documents) · [Accuracy](#accuracy) · [Project layout](#project-layout) ·
+[Changing or adding an NER model](#changing-or-adding-an-ner-model) · [Sentiment analysis](#sentiment-analysis) · [Deploying](#deploying-backend-on-an-oracle-cloud-vm-frontend-on-vercel) · [Translation providers](#translation-providers) · [Documents](#documents) · [Accuracy](#accuracy) · [Project layout](#project-layout) ·
 [Development](#development) · [Known limitations](#known-limitations) · [License](#license)
 
 ## Features
@@ -26,6 +26,7 @@ private history, and export everything.
 | Translation | 9 languages in any direction; offline open models by default, Azure optional |
 | Language detection | Automatic, or choose the source language yourself |
 | Documents | Upload, extract text (PDF line-break repair included), analyse and translate as a background job |
+| Sentiment analysis | Positive / neutral / negative for the whole text and for each sentence, with a *mixed* flag; correct the labels by hand on the Annotate and Review pages; saved and exported (typed text only for now, not uploaded documents) |
 | Entity correction | Fix the model's entities by hand, one sentence at a time (change, add, remove, mark as doubtful, new labels), on the Annotate and Review pages |
 | History and export | Per-user history; export to JSON, CSV, Excel, TXT, XML or PDF; training formats CoNLL/BIO and JSONL |
 | Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; co-admins chosen by the admin; rented IDs with limits; failed-login limit |
@@ -199,6 +200,23 @@ It then serves every language that uses the model. If the file is missing or can
 The export script records the source model in `export_info.json` and the app **refuses an export made from a different model**. The old setting `NER_ONNX_DIR` / `NER_ONNX_FILE` still works for English, but it does not say
 which model it belongs to, so it is deprecated (a warning is logged; folders without `export_info.json` cannot be checked): when you change the English model, export the new one again and use the registry instead.
 `GET /health/models` (`ner_onnx`) shows which loaded models run from an ONNX build.
+
+## Sentiment analysis
+
+The **Sentiment** button (permission `sentiment.run`, part of the Annotator policy) labels the text and each sentence as positive, neutral or negative
+(`POST /api/sentiment`, `backend/sentiment.py`). Sentences are split with the same rule as the entity editor; the overall label is the length-weighted average
+of the sentence probabilities, and *mixed* means at least one sentence is clearly positive (>= 0.6) and one clearly negative. Corrections are stored with the
+annotation (`sentiment` field, `manual: true`) and appear in every export. Editing the text drops a saved sentiment, because its sentence offsets would be wrong.
+
+Models are chosen in [`backend/sentiment_models.json`](backend/sentiment_models.json) like the NER registry (`SENTIMENT_MODEL` / `SENTIMENT_MODELS_FILE` override it). Both are Apache-2.0 and pinned to a commit:
+
+| Route | Model | Measured (polar accuracy, positive vs negative, chance = 0.50) |
+|---|---|---|
+| `en` | `clapAI/modernBERT-base-multilingual-sentiment` | 0.93 on English product reviews (lxyuan 0.83) |
+| `*` (all other languages) | `lxyuan/distilbert-base-multilingual-cased-sentiments-student` | IndicSentiment reviews: gu 0.74, ur 0.73, bn 0.72, mr 0.72, kn 0.70, ml 0.69, pa 0.68, hi 0.68 (beta); ta 0.65, as 0.62, te 0.56, bd 0.51, or 0.49 (experimental, shown with a warning); tweets ar 0.79, fr 0.80, es 0.78, de 0.75 |
+
+Caveats: lxyuan almost never answers *neutral* (three-label macro-F1 on tweets only 0.36-0.47); clapAI is at chance level on the Indian languages, which is why it is used for English only;
+no language has a three-label test or a native-speaker check yet, so none is "stable". Details: `evaluation/RESULTS.md`, "Sentiment"; rerun with `python evaluation/eval_sentiment.py`.
 
 ## Deploying: backend on an Oracle Cloud VM, frontend on Vercel
 

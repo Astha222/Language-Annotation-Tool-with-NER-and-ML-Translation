@@ -1,7 +1,7 @@
 // Correct the entities the model found, one sentence at a time (modelled on the CFILT "NER Recognition and Correction Tool" used to build
 // the HiNER dataset): click a word, or two words for a phrase, then a tag in the legend; click an entity to change its tag, mark it as
 // doubtful or remove it. Toolbar: output style, Undo, Clear Tags, Previous / Next sentence, Tag Sentence (run the model again on this
-// sentence) and Save.
+// sentence) and Save. To find the way in a long text: Next doubt, Low score (the model was unsure), Find a word and Go to a number.
 // For a saved document the caller passes its own units instead of sentences (lines, spreadsheet rows, the cells of a column; see
 // DocumentEditor) and the parts already checked: then each unit can be marked as checked, which saves at once.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -9,7 +9,7 @@ import { View, Text, TextInput, TouchableOpacity, StyleSheet, Platform } from 'r
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   EditEntity, Span, placeEntities, splitSentences, sentenceUnits, addEntity, relabelEntity, removeEntity, toggleDoubt,
-  clearSpan, replaceSpan, forSaving, normalizeLabel,
+  clearSpan, replaceSpan, forSaving, normalizeLabel, findAll, nextUnitWith, isLowScore, LOW_SCORE,
 } from '../utils/entityEdit';
 import { Segment, mergeSpans, addSpan, removeSpan, isChecked } from '../utils/docSegments';
 import { AiAssist, AiSuggestion } from '../utils/llmAssist';
@@ -76,6 +76,8 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
   };
   const [idx, setIdx] = useState(() => (tracking ? Math.max(0, firstOpen(sentences, mergeSpans(initialChecked || []))) : 0));
   const [goTo, setGoTo] = useState('');
+  const [query, setQuery] = useState('');
+  const [found, setFound] = useState<Span | null>(null);           // the place Find a word went to, shown highlighted
   const firstRun = useRef(true);
   useEffect(() => {                                    // new units (another mode or column): start at the first unchecked one
     if (firstRun.current) { firstRun.current = false; return; }
@@ -191,7 +193,7 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
     if (next.length === ents.length) { say(`This ${unit} has no tags to clear.`); return; }
     commit(next);
   };
-  const go = (d: number) => { setIdx((i) => Math.min(sentences.length - 1, Math.max(0, i + d))); setSel(null); setMenuOpen(false); };
+  const go = (d: number) => { setIdx((i) => Math.min(sentences.length - 1, Math.max(0, i + d))); setSel(null); setMenuOpen(false); setFound(null); };
 
   const tagSentence = async () => {
     if (!onTagSentence || busy) return;
@@ -289,7 +291,35 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
   const jump = () => {
     const n = Number(goTo);
     if (!Number.isInteger(n) || n < 1 || n > sentences.length) { say(`Type a number from 1 to ${sentences.length.toLocaleString()}.`, 'err'); return; }
-    setIdx(n - 1); setSel(null); setGoTo('');
+    setIdx(n - 1); setSel(null); setGoTo(''); setFound(null);
+  };
+
+  // Next doubt / Low score: the next entity of that kind, first further on in this unit, then in the units after it (going round).
+  type Mark = Span & { index: number };
+  const doubtMarks = useMemo<Mark[]>(() => ents.flatMap((e, i) => (e.doubt ? [{ start: e.start, end: e.end, index: i }] : [])), [ents]);
+  const lowMarks = useMemo<Mark[]>(() => ents.flatMap((e, i) => (isLowScore(e) ? [{ start: e.start, end: e.end, index: i }] : [])), [ents]);
+  const nextFlagged = (marks: Mark[], none: string) => {
+    const inUnit = (m: Span) => m.start < sentence.end && m.end > sentence.start;
+    const cur = sel?.kind === 'entity' ? ents[sel.index] : null;
+    const here = cur && inUnit(cur) ? marks.find((m) => m.start > cur.start && inUnit(m)) : undefined;
+    if (here) { setSel({ kind: 'entity', index: here.index }); return; }
+    const hit = nextUnitWith(sentences, idx, marks);
+    if (!hit) { say(none); return; }
+    setIdx(hit.unit); setSel({ kind: 'entity', index: marks[hit.mark].index }); setMenuOpen(false); setFound(null);
+  };
+
+  // Find a word (upper / lower case ignored): a new search starts at this unit, pressing Find again goes to the next unit that holds it.
+  // The place is highlighted.
+  const find = () => {
+    const q = query.trim();
+    if (!q) { say('Type a word to find.'); return; }
+    const spans = findAll(text, q);
+    const hit = spans.length ? nextUnitWith(sentences, found ? idx : idx - 1, spans) : null;
+    if (!hit) { say(spans.length ? `"${q}" is not in any ${unit} shown here (try another mode or column).` : `"${q}" is not in the text.`, 'err'); return; }
+    const place = spans[hit.mark];
+    setIdx(hit.unit); setSel(null); setMenuOpen(false); setFound(place);
+    const where = sentences[hit.unit].label || `${Unit} ${hit.unit + 1}`;
+    say(`"${q}" found in ${where} · ${spans.length >= 10000 ? '10,000+' : spans.length.toLocaleString()} place${spans.length === 1 ? '' : 's'} in the text`, 'ok');
   };
 
   const addLabel = () => {
@@ -340,12 +370,13 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
     <Text style={styles.sentence}>
       {units.map((u, k) => {
         const piece = text.slice(u.start, u.end);
-        if (u.kind === 'gap') return <Text key={k}>{piece}</Text>;
+        const hit = !!found && u.start < found.end && u.end > found.start;
+        if (u.kind === 'gap') return <Text key={k} style={hit && styles.found}>{piece}</Text>;
         if (u.kind === 'token') {
           const on = !!span && u.start >= span.start && u.end <= span.end;
           return (
             <Text key={k} onPress={editable ? () => clickToken(u.token) : undefined}
-              style={[editable && pointer, on && styles.tokenSelected]}>{piece}</Text>
+              style={[editable && pointer, hit && styles.found, on && styles.tokenSelected]}>{piece}</Text>
           );
         }
         const e = ents[u.entity];
@@ -360,7 +391,7 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
         }
         return (
           <Text key={k} onPress={() => clickEntity(u.entity)}
-            style={[pointer, styles.entity, { backgroundColor: c.bg, color: c.fg }, e.doubt && styles.entityDoubt, on && styles.entitySelected]}>
+            style={[pointer, styles.entity, { backgroundColor: c.bg, color: c.fg }, e.doubt && styles.entityDoubt, hit && styles.foundEntity, on && styles.entitySelected]}>
             {piece}
             <Text style={[styles.entityTag, { color: c.fg }]}>{` ${e.entity_group}${e.doubt ? ' ?' : ''}`}</Text>
           </Text>
@@ -503,13 +534,26 @@ export default function EntityEditor({ text, initialEntities, editable, readOnly
             </TouchableOpacity>
           ) : null}
           {toolBtn('Next unchecked ▶', nextOpen, { disabled: done === sentences.length })}
-          <View style={styles.goWrap}>
-            <TextInput style={styles.goInput} value={goTo} onChangeText={setGoTo} onSubmitEditing={jump} placeholder={`Go to ${unit} #`}
-              placeholderTextColor="#9aa3b5" keyboardType="number-pad" maxLength={7} />
-            {toolBtn('Go', jump)}
-          </View>
         </View>
       ) : null}
+      {/* finding the way in a long text */}
+      <View style={styles.checkRow}>
+        {toolBtn(`Next doubt (${doubtMarks.length.toLocaleString()}) ▶`, () => nextFlagged(doubtMarks, 'No entity is marked Doubt.'), { disabled: !doubtMarks.length })}
+        {toolBtn(`Low score < ${Math.round(LOW_SCORE * 100)}% (${lowMarks.length.toLocaleString()}) ▶`,
+          () => nextFlagged(lowMarks, 'No entity has a low model score.'), { disabled: !lowMarks.length })}
+        <View style={styles.findWrap}>
+          <TextInput style={[styles.goInput, styles.findInput]} value={query} onChangeText={(v) => { setQuery(v); setFound(null); }} onSubmitEditing={find}
+            placeholder="Find a word" placeholderTextColor="#9aa3b5" maxLength={100} />
+          {toolBtn('Find ▶', find, { disabled: !query.trim() })}
+          {sentences.length > 1 ? (
+            <>
+              <TextInput style={styles.goInput} value={goTo} onChangeText={setGoTo} onSubmitEditing={jump} placeholder={`Go to ${unit} #`}
+                placeholderTextColor="#9aa3b5" keyboardType="number-pad" maxLength={7} />
+              {toolBtn('Go', jump)}
+            </>
+          ) : null}
+        </View>
+      </View>
       {notice ? (
         <Text style={[styles.notice, notice.type === 'ok' && styles.noticeOk, notice.type === 'err' && styles.noticeErr]}>{notice.msg}</Text>
       ) : null}
@@ -576,8 +620,11 @@ const styles = StyleSheet.create({
   checkBtnOn: { backgroundColor: '#16a34a' },
   checkBtnText: { fontSize: 13, fontWeight: '700', color: '#15803d' },
   checkBtnTextOn: { color: '#fff' },
-  goWrap: { flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 'auto' as any },
   goInput: { borderWidth: 1, borderColor: '#d1d5db', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 6, fontSize: 13, width: 120, color: '#1a1f36' },
+  findWrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  findInput: { width: 150 },
+  found: { backgroundColor: '#fde68a' },
+  foundEntity: { borderWidth: 2, borderColor: '#f59e0b' },
   saveState: { fontSize: 12, fontWeight: '700', marginLeft: 'auto' as any },
   saveStateDirty: { color: '#b45309' },
   saveStateClean: { color: '#16a34a' },

@@ -14,6 +14,8 @@ import EntityEditor from '../components/EntityEditor';
 import DocumentEditor from '../components/DocumentEditor';
 import { useAiAssist } from '../utils/llmAssist';
 import { EditEntity, allPlaced } from '../utils/entityEdit';
+import SentimentPanel from '../components/SentimentPanel';
+import { SentimentResult, sentimentSummary, parseSentiment } from '../utils/sentiment';
 import { isSpreadsheetName } from '../utils/docSegments';
 
 import { BACKEND_URL } from '../config';
@@ -66,13 +68,14 @@ function triggerDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-function buildExportRow(inputText: string, translation: string, ner: any[], src: string, tgt: string) {
+function buildExportRow(inputText: string, translation: string, ner: any[], src: string, tgt: string, sentiment: SentimentResult | null = null) {
   return {
     original_text: inputText,
     translated_text: translation,
     source_language: LANG_NAME[src] || src.toUpperCase(),
     target_language: LANG_NAME[tgt] || tgt.toUpperCase(),
     entities: JSON.stringify(ner),
+    ...(sentiment ? { sentiment: sentimentSummary(sentiment), sentiment_detail: JSON.stringify(sentiment) } : {}),
     exported_at: new Date().toISOString(),
   };
 }
@@ -116,6 +119,7 @@ export default function HomeScreen() {
   const ai = useAiAssist(token);
   const canNer = can('ner.run');
   const canTranslate = can('translate.run');
+  const canSentiment = can('sentiment.run');
   const canUpload = can('documents.upload');
   const canExport = can('export.use');
   // Without this permission a repeated analysis is saved as a new entry instead of changing the saved one
@@ -140,7 +144,9 @@ export default function HomeScreen() {
   const [nerLoading, setNerLoading]             = useState(false);
   const [transLoading, setTransLoading]         = useState(false);
   const [bothLoading, setBothLoading]           = useState(false);
-  const loading = nerLoading || transLoading || bothLoading;
+  const [sentimentLoading, setSentimentLoading] = useState(false);
+  const [sentimentResult, setSentimentResult]   = useState<SentimentResult | null>(null);
+  const loading = nerLoading || transLoading || bothLoading || sentimentLoading;
   const [nerRan, setNerRan]                     = useState(false);
   const [transRan, setTransRan]                 = useState(false);
   const [nerResults, setNerResults]             = useState<any[]>([]);
@@ -156,6 +162,10 @@ export default function HomeScreen() {
 
   // document (file upload) mode
   const [doc, setDoc]                           = useState<DocInfo | null>(null);
+  const docRef = useRef<DocInfo | null>(null);
+  docRef.current = doc;
+  // Finished analyses of the files of a bulk upload (doc_id -> job), so going back to a file shows its result again.
+  const docJobs = useRef<Record<string, any>>({});
   const [uploading, setUploading]               = useState(false);
   const [uploadPct, setUploadPct]               = useState(0);
   const [job, setJob]                           = useState<JobState | null>(null);
@@ -203,7 +213,7 @@ export default function HomeScreen() {
   const resetResults = () => {
     setNerResults([]); setTranslationResult(''); setDetectedLang(''); setSaved(false); setSavedId(null);
     setNerSummary(null); setResultNote(''); setJobWarnings([]); setEngineNote('');
-    setNerRan(false); setTransRan(false); setEditorSeed(null); setDocEditing(false); setDocDirty(false);
+    setNerRan(false); setTransRan(false); setEditorSeed(null); setDocEditing(false); setDocDirty(false); setSentimentResult(null);
   };
 
   const handleTextChange = (text: string) => {
@@ -211,7 +221,7 @@ export default function HomeScreen() {
     if (lastAnalyzedText.current !== null && text !== lastAnalyzedText.current) {
       resetResults();
       lastAnalyzedText.current = null;
-    } else if (savedId !== null || nerRan || transRan || nerResults.length > 0 || translationResult) {
+    } else if (savedId !== null || nerRan || transRan || nerResults.length > 0 || translationResult || sentimentResult) {
       resetResults();
       lastAnalyzedText.current = null;
     }
@@ -229,8 +239,25 @@ export default function HomeScreen() {
   };
 
   const removeDoc = () => {
-    if (doc) removeDocOnServer(doc.doc_id);
+    if (doc) {
+      removeDocOnServer(doc.doc_id);
+      delete docJobs.current[doc.doc_id];
+      const left = bulkResults?.uploaded.filter((d) => d.doc_id !== doc.doc_id);
+      if (bulkResults && left) setBulkResults(left.length || bulkResults.errors.length ? { ...bulkResults, uploaded: left } : null);
+    }
     setDoc(null); setUploadedFileName(''); lastAnalyzedText.current = null; resetResults();
+  };
+
+  // Bulk upload: work on another of the uploaded files. A file analysed before shows its result again (it is also in History).
+  const switchDoc = (d: DocInfo) => {
+    if (loading || d.doc_id === doc?.doc_id) return;
+    if (docDirty && Platform.OS === 'web' && typeof window !== 'undefined'
+      && !window.confirm('Your corrections are not saved. Open another file anyway?')) return;
+    setDoc(d); setUploadedFileName(d.filename); lastAnalyzedText.current = null;
+    resetResults();
+    const done = docJobs.current[d.doc_id];
+    if (done) applyJobResult(done, true);
+    else if (sourceLang === 'auto' && d.detected_language) setDetectedLang(d.detected_language);
   };
 
   const uploadDocument = async (file: File) => {
@@ -247,6 +274,7 @@ export default function HomeScreen() {
         onUploadProgress: (e) => { if (e.total) setUploadPct(Math.round((100 * e.loaded) / e.total)); },
       });
       if (doc) removeDocOnServer(doc.doc_id);       // replacing an earlier upload
+      setBulkResults(null);                         // a single file replaces the files of a bulk upload
       const d: DocInfo = res.data;
       setDoc(d); setInputText(''); setUploadedFileName(d.filename);
       lastAnalyzedText.current = null;
@@ -277,6 +305,7 @@ export default function HomeScreen() {
         const reader = new FileReader();
         reader.onload = (evt) => {
           setDoc(null);
+          setBulkResults(null);
           setUploadedFileName(file.name);
           const t = (evt.target?.result as string) || '';
           setInputText(t);
@@ -318,7 +347,10 @@ export default function HomeScreen() {
         );
         // Auto-select the first successfully uploaded document
         if (uploaded.length > 0) {
-          if (doc) removeDocOnServer(doc.doc_id);
+          if (docRef.current) removeDocOnServer(docRef.current.doc_id);   // the ref: this callback was made with the first render's state
+          docJobs.current = {};
+          lastAnalyzedText.current = null;
+          resetResults();
           setDoc(uploaded[0]);
           setUploadedFileName(uploaded[0].filename);
           if (sourceLang === 'auto' && uploaded[0].detected_language) setDetectedLang(uploaded[0].detected_language);
@@ -351,7 +383,7 @@ export default function HomeScreen() {
   };
 
   // ── uploaded document: background job on the server, polled for progress ──
-  const applyJobResult = (j: any) => {
+  const applyJobResult = (j: any, quiet = false) => {
     const res = j.result;
     const mode = res.mode || 'both';
     setDetectedLang(res.source_lang);
@@ -381,8 +413,8 @@ export default function HomeScreen() {
       : mode === 'translate'
       ? 'Document translation completed and saved'
       : 'Document analyzed and saved';
-    showToast(j.warnings?.length ? 'Saved with a warning - see the Output panel' : msg,
-              j.warnings?.length ? 'info' : 'success');
+    if (!quiet) showToast(j.warnings?.length ? 'Saved with a warning - see the Output panel' : msg,
+                          j.warnings?.length ? 'info' : 'success');
   };
 
   const analyzeDocument = async (mode: 'ner' | 'translate' | 'both') => {
@@ -448,7 +480,7 @@ export default function HomeScreen() {
           continue;                                                        // brief network blip: try again
         }
         setJob({ status: j.status, stage: j.stage, progress: j.progress });
-        if (j.status === 'done')      { applyJobResult(j); return; }
+        if (j.status === 'done')      { docJobs.current[doc.doc_id] = j; applyJobResult(j); return; }
         if (j.status === 'error')     { showToast(j.error || 'Processing failed', 'error'); return; }
         if (j.status === 'cancelled') { showToast('Cancelled', 'info'); return; }
       }
@@ -551,7 +583,7 @@ export default function HomeScreen() {
   };
 
   const handleAnalyzeNer = async () => {
-    if (nerLoading || transLoading || bothLoading || uploading) return;
+    if (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) return;
     if (doc) { await analyzeDocument('ner'); return; }
     if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
 
@@ -599,8 +631,55 @@ export default function HomeScreen() {
     }
   };
 
+  // Save a sentiment result (fresh from the model, or corrected by hand) with the analysis on screen.
+  const saveSentiment = async (result: SentimentResult, srcLang?: string) => {
+    const sentiment = JSON.stringify(result);
+    if (savedId !== null && canEdit) {
+      await axios.put(`${BACKEND_URL}/api/annotations/${savedId}`, { sentiment, ...(srcLang ? { source_lang: srcLang } : {}) }, authHeaders());
+    } else {
+      const res = await axios.post(`${BACKEND_URL}/api/annotations`, {
+        original_text: inputText,
+        translated_text: translationResult || null,
+        ner_tags: JSON.stringify(nerResults),
+        sentiment,
+        source_lang: srcLang || detectedLang || (sourceLang !== 'auto' ? sourceLang : 'en'),
+        target_lang: targetLang || 'fr',
+      }, authHeaders());
+      setSavedId(res.data.id);
+    }
+    setSentimentResult(result);
+    setSaved(true);
+  };
+
+  const handleSentiment = async () => {
+    if (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) return;
+    if (doc) { showToast('Sentiment works on typed or pasted text for now, not on uploaded documents', 'info'); return; }
+    if (!inputText.trim()) { showToast('Please enter some text first', 'error'); return; }
+
+    setSentimentLoading(true);
+    setSentimentResult(null);
+    startStep('Finding sentiment…');
+    try {
+      const srcLang = await resolveSourceLanguage(inputText);
+      startStep('Finding sentiment…');
+      const res = await axios.post(`${BACKEND_URL}/api/sentiment`, { text: inputText, lang: srcLang }, authHeaders());
+      const result: SentimentResult = res.data;
+      setSentimentResult(result);
+      lastAnalyzedText.current = inputText;
+      startStep('Saving…');
+      await saveSentiment(result, srcLang);
+      showToast(`Sentiment: ${sentimentSummary(result)}`, 'success');
+    } catch (err: any) {
+      if (err?.response?.status === 401) return;
+      showToast(err?.response?.data?.detail || 'Sentiment analysis failed', 'error');
+    } finally {
+      endSteps();
+      setSentimentLoading(false);
+    }
+  };
+
   const handleTranslate = async () => {
-    if (nerLoading || transLoading || bothLoading || uploading) return;
+    if (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) return;
     if (doc) { await analyzeDocument('translate'); return; }
     if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
     if (!targetLang) { showToast('Please select a target language', 'error'); return; }
@@ -651,7 +730,7 @@ export default function HomeScreen() {
   };
 
   const handleAnalyzeAndTranslate = async () => {
-    if (nerLoading || transLoading || bothLoading || uploading) return;
+    if (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) return;
     if (doc) { await analyzeDocument('both'); return; }
     if (!inputText.trim()) { showToast('Please enter some text first, or upload a file', 'error'); return; }
     if (!targetLang) { showToast('Please select a target language', 'error'); return; }
@@ -775,14 +854,14 @@ export default function HomeScreen() {
 
     // Prefer the saved server copy so the file matches what is in History even if the input box was edited
     // after analysis; fall back to what is on screen if it was not saved or the fetch fails.
-    let row = buildExportRow(inputText, translationResult, nerResults, detectedLang || sourceLang, targetLang);
+    let row = buildExportRow(inputText, translationResult, nerResults, detectedLang || sourceLang, targetLang, sentimentResult);
     if (savedId !== null) {
       try {
         const res = await axios.get(`${BACKEND_URL}/api/annotations/${savedId}`, authHeaders());
         const a = res.data;
         let ner: any[] = [];
         try { ner = a.ner_tags ? JSON.parse(a.ner_tags) : []; } catch { ner = []; }
-        row = buildExportRow(a.original_text, a.translated_text ?? '', ner, a.source_lang, a.target_lang);
+        row = buildExportRow(a.original_text, a.translated_text ?? '', ner, a.source_lang, a.target_lang, parseSentiment(a.sentiment));
       } catch (err: any) {
         if (err?.response?.status === 401) return; // session expired: the interceptor logs out
         showToast('Could not load the saved copy - exporting what is on screen', 'info');
@@ -794,7 +873,7 @@ export default function HomeScreen() {
   };
 
   const getNerColor = (eg: string) => NER_COLORS[eg] || { bg: '#fce4ec', text: '#880e4f', label: eg };
-  const hasResults = !!(translationResult || nerResults.length > 0 || (nerRan && !nerLoading));
+  const hasResults = !!(translationResult || nerResults.length > 0 || (nerRan && !nerLoading) || sentimentResult);
   const resolvedSrc = detectedLang || (sourceLang !== 'auto' ? sourceLang : '');
 
   return (
@@ -860,25 +939,29 @@ export default function HomeScreen() {
             </View>
           </View>
 
-          {bulkUploading ? (
-            <View style={styles.docCard}>
-              <Text style={styles.docName}>Uploading multiple files…</Text>
-              <Text style={styles.docMeta}>Please wait while files are being processed</Text>
-            </View>
-          ) : bulkResults ? (
-            <View style={styles.docCard}>
+          {!bulkUploading && bulkResults ? (
+            <View style={[styles.docCard, styles.bulkCard]}>
               <View style={styles.docHeader}>
-                <Text style={styles.docName}>Bulk Upload Complete</Text>
+                <Text style={styles.docName}>{`Bulk upload: ${bulkResults.uploaded.length} file${bulkResults.uploaded.length !== 1 ? 's' : ''}`}</Text>
                 <TouchableOpacity onPress={() => setBulkResults(null)}>
-                  <Text style={styles.docRemove}>Dismiss</Text>
+                  <Text style={styles.docRemove}>Hide list</Text>
                 </TouchableOpacity>
               </View>
-              {bulkResults.uploaded.length > 0 && (
-                <Text style={styles.docMeta}>
-                  {bulkResults.uploaded.length} file{bulkResults.uploaded.length !== 1 ? 's' : ''} ready:{' '}
-                  {bulkResults.uploaded.map(d => d.filename).join(', ')}
-                </Text>
-              )}
+              <View style={styles.bulkList}>
+                {bulkResults.uploaded.map((d) => {
+                  const on = d.doc_id === doc?.doc_id;
+                  const done = !!docJobs.current[d.doc_id];
+                  return (
+                    <TouchableOpacity key={d.doc_id} onPress={() => switchDoc(d)} disabled={loading && !on}
+                      style={[styles.bulkItem, on && styles.bulkItemOn, loading && !on && styles.btnDisabled]}>
+                      <Text style={[styles.bulkItemName, on && styles.bulkItemNameOn]} numberOfLines={1}>{d.filename}</Text>
+                      <Text style={[styles.bulkItemMeta, done && styles.bulkItemDone]}>
+                        {done ? '✓ analysed' : `${d.chars.toLocaleString()} characters`}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
               {bulkResults.errors.length > 0 && (
                 <Text style={[styles.docMeta, { color: '#dc2626' }]}>
                   {bulkResults.errors.length} failed:{' '}
@@ -886,8 +969,15 @@ export default function HomeScreen() {
                 </Text>
               )}
               <Text style={styles.docHint}>
-                First file selected. Click Analyze &amp; Translate to process it, then switch between files if needed.
+                Click a file to work on it, analyse it with the buttons below, then check and correct it. A file you analysed shows its result again; every result is also saved in History.
               </Text>
+            </View>
+          ) : null}
+
+          {bulkUploading ? (
+            <View style={styles.docCard}>
+              <Text style={styles.docName}>Uploading multiple files…</Text>
+              <Text style={styles.docMeta}>Please wait while files are being processed</Text>
             </View>
           ) : uploading ? (
             <View style={styles.docCard}>
@@ -993,10 +1083,10 @@ export default function HomeScreen() {
               style={[
                 styles.actionBtn,
                 styles.nerBtn,
-                (nerLoading || transLoading || bothLoading || uploading) && styles.btnDisabled,
+                (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) && styles.btnDisabled,
               ]}
               onPress={handleAnalyzeNer}
-              disabled={nerLoading || transLoading || bothLoading || uploading}
+              disabled={nerLoading || transLoading || bothLoading || sentimentLoading || uploading}
             >
               <Text style={styles.actionBtnText}>
                 {job && job.stage.toLowerCase().includes('finding') && nerLoading
@@ -1011,10 +1101,10 @@ export default function HomeScreen() {
               style={[
                 styles.actionBtn,
                 styles.translateBtn,
-                (nerLoading || transLoading || bothLoading || uploading) && styles.btnDisabled,
+                (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) && styles.btnDisabled,
               ]}
               onPress={handleTranslate}
-              disabled={nerLoading || transLoading || bothLoading || uploading}
+              disabled={nerLoading || transLoading || bothLoading || sentimentLoading || uploading}
             >
               <Text style={styles.actionBtnText}>
                 {job && job.stage.toLowerCase().includes('translating') && transLoading
@@ -1029,10 +1119,10 @@ export default function HomeScreen() {
               style={[
                 styles.actionBtn,
                 styles.bothBtn,
-                (nerLoading || transLoading || bothLoading || uploading) && styles.btnDisabled,
+                (nerLoading || transLoading || bothLoading || sentimentLoading || uploading) && styles.btnDisabled,
               ]}
               onPress={handleAnalyzeAndTranslate}
-              disabled={nerLoading || transLoading || bothLoading || uploading}
+              disabled={nerLoading || transLoading || bothLoading || sentimentLoading || uploading}
             >
               <Text style={styles.actionBtnText}>
                 {job && bothLoading
@@ -1043,10 +1133,22 @@ export default function HomeScreen() {
               </Text>
             </TouchableOpacity>) : null}
 
+            {canSentiment ? (<TouchableOpacity
+              style={[
+                styles.actionBtn,
+                styles.sentimentBtn,
+                (nerLoading || transLoading || bothLoading || sentimentLoading || uploading || !!doc) && styles.btnDisabled,
+              ]}
+              onPress={handleSentiment}
+              disabled={nerLoading || transLoading || bothLoading || sentimentLoading || uploading}
+            >
+              <Text style={styles.actionBtnText}>{sentimentLoading ? (stepLabel || 'Finding sentiment…') : 'Sentiment'}</Text>
+            </TouchableOpacity>) : null}
+
             <TouchableOpacity
               style={styles.ghostBtn}
               onPress={handleClear}
-              disabled={nerLoading || transLoading || bothLoading || uploading}
+              disabled={nerLoading || transLoading || bothLoading || sentimentLoading || uploading}
             >
               <Text style={styles.ghostBtnText}>Clear</Text>
             </TouchableOpacity>
@@ -1129,7 +1231,23 @@ export default function HomeScreen() {
                 <Text style={styles.emptyOutputIconText}>O</Text>
               </View>
               <Text style={styles.emptyOutputTitle}>No output yet</Text>
-              <Text style={styles.emptyOutputSub}>Enter text or upload a document on the left and click Analyze NER, Translate, or Analyze & Translate</Text>
+              <Text style={styles.emptyOutputSub}>{`Enter text or upload a document on the left and click Analyze NER, Translate, or Analyze & Translate${canSentiment ? ' (or Sentiment, for typed text)' : ''}`}</Text>
+            </View>
+          ) : null}
+
+          {/* Sentiment (typed text only) */}
+          {sentimentResult && !doc && !sentimentLoading ? (
+            <View style={styles.resultBlock}>
+              <View style={styles.resultBlockHeader}>
+                <Text style={styles.resultBlockTitle}>Sentiment - check and correct</Text>
+              </View>
+              <SentimentPanel
+                text={lastAnalyzedText.current ?? inputText}
+                result={sentimentResult}
+                editable={canEdit}
+                readOnlyNote="Correcting sentiment needs the permission to edit your own annotations. Ask the admin for it."
+                onSave={(r) => saveSentiment(r)}
+              />
             </View>
           ) : null}
 
@@ -1496,6 +1614,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#4f46e5',
     shadowColor: '#4f46e5',
   },
+  sentimentBtn: {
+    backgroundColor: '#0d9488',
+    shadowColor: '#0d9488',
+  },
   actionBtnText: {
     color: '#fff',
     fontSize: 13,
@@ -1670,6 +1792,14 @@ const styles = StyleSheet.create({
   },
   docPreview: { fontSize: 13, color: '#374151', lineHeight: 19 },
   docHint: { fontSize: 11, color: '#8b92a9', marginTop: 10 },
+  bulkCard: { marginBottom: 10 },
+  bulkList: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+  bulkItem: { borderWidth: 1, borderColor: '#c7d2fe', backgroundColor: '#fff', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, maxWidth: 260 },
+  bulkItemOn: { borderColor: '#7c3aed', backgroundColor: '#f5f3ff', borderWidth: 2 },
+  bulkItemName: { fontSize: 13, fontWeight: '600', color: '#1a1f36' },
+  bulkItemNameOn: { color: '#5b21b6', fontWeight: '800' },
+  bulkItemMeta: { fontSize: 11, color: '#6b7280', marginTop: 2 },
+  bulkItemDone: { color: '#15803d', fontWeight: '700' },
 
   // Progress
   progressWrap: { marginTop: 14 },

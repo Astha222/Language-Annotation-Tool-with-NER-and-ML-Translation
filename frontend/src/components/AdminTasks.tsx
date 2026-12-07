@@ -135,8 +135,13 @@ export default function AdminTasks({ token, showToast, onShared }: { token: stri
         {open.kind !== 'translate' ? (
           <View style={ui.card}>
             <Text style={ui.heading}>{`Entities (${entities.length})`}</Text>
+            {entities.some((e) => e.doubt) ? (
+              <Text style={[ui.small, ui.failed]}>{`The user marked ${entities.filter((e) => e.doubt).length} as Doubt (not sure); check those first.`}</Text>
+            ) : null}
             {entities.length === 0 ? <Text style={ui.small}>None marked.</Text> : entities.slice((workPage - 1) * ENTITIES_PER_PAGE, workPage * ENTITIES_PER_PAGE).map((e, i) => (
-              <Text key={`${e.start}-${i}`} style={[ui.text, ui.line]}>{`${e.word} · ${e.entity_group} · at ${e.start}${e.manual ? ' · added by the user' : ''}`}</Text>
+              <Text key={`${e.start}-${i}`} style={[ui.text, ui.line, e.doubt && ui.failed]}>
+                {`${e.word} · ${e.entity_group} · at ${e.start}${e.manual ? ' · tagged by the user' : ''}${e.doubt ? ' · DOUBT' : ''}`}
+              </Text>
             ))}
             {pages > 1 ? <Pager page={workPage} pages={pages} total={entities.length} onPage={setWorkPage} /> : null}
           </View>

@@ -11,6 +11,8 @@ import EntityEditor, { SaveWhat } from '../components/EntityEditor';
 import DocumentEditor from '../components/DocumentEditor';
 import { useAiAssist } from '../utils/llmAssist';
 import { EditEntity, Span, allPlaced, placeEntities, forSaving } from '../utils/entityEdit';
+import SentimentPanel from '../components/SentimentPanel';
+import { SentimentResult, parseSentiment } from '../utils/sentiment';
 
 const NER_COLORS: Record<string, { bg: string; text: string; label: string }> = {
   PER:  { bg: '#e3f2fd', text: '#1565c0', label: 'Person' },
@@ -38,6 +40,7 @@ interface ReviewItem {
   original_text: string;
   translated_text: string | null;
   ner_tags: string | null;
+  sentiment?: string | null;
   source_lang: string;
   target_lang: string;
   source_name: string | null;
@@ -265,6 +268,13 @@ export default function ReviewScreen() {
     return res.data.entities || [];
   };
 
+  // ── Correct sentiment ───────────────────────────────────
+  const saveSentiment = async (id: number, result: SentimentResult) => {
+    const res = await axios.patch(`${BACKEND_URL}/api/annotations/${id}`, { sentiment: JSON.stringify(result) }, authHeaders());
+    setItems(prev => prev.map(it => it.id === id ? { ...it, ...res.data } : it));
+    showToast('Sentiment saved — review status reset to Pending', 'success');
+  };
+
   // ── Edit actions ────────────────────────────────────────
   const startEdit = async (item: ReviewItem) => {
     if (!closeCorrect()) return;
@@ -295,11 +305,16 @@ export default function ReviewScreen() {
         dropped = editEntities.length - moved.length;
         body.ner_tags = JSON.stringify(moved);
       }
+      const hadSentiment = !!items.find(it => it.id === editId)?.sentiment;
       const res = await axios.patch(`${BACKEND_URL}/api/annotations/${editId}`, body, authHeaders());
       setItems(prev => prev.map(it => it.id === editId ? { ...it, ...res.data } : it));
-      showToast(dropped
-        ? `Saved. ${dropped} entit${dropped === 1 ? 'y was' : 'ies were'} dropped because the words are no longer in the text.`
-        : 'Saved — review status reset to Pending', dropped ? 'info' : 'success');
+      // The server drops a saved sentiment when the text changes: its sentences would point at the wrong words.
+      const sentimentGone = hadSentiment && !res.data.sentiment;
+      const notes = [
+        dropped ? `${dropped} entit${dropped === 1 ? 'y was' : 'ies were'} dropped because the words are no longer in the text.` : '',
+        sentimentGone ? 'The sentiment was removed because the text changed; run Sentiment again on the Annotate page.' : '',
+      ].filter(Boolean);
+      showToast(notes.length ? `Saved. ${notes.join(' ')}` : 'Saved — review status reset to Pending', notes.length ? 'info' : 'success');
       setEditId(null);
     } catch (e: any) {
       showToast(e?.response?.data?.detail || 'Save failed', 'error');
@@ -463,6 +478,16 @@ export default function ReviewScreen() {
                         <Text style={styles.noEntities}>No entities detected</Text>
                       )}
                     </View>
+                    {(() => {
+                      const sentiment = parseSentiment(item.sentiment);
+                      return sentiment ? (
+                        <View style={styles.section}>
+                          <Text style={styles.sectionLabel}>Sentiment</Text>
+                          <SentimentPanel text={item.original_text} result={sentiment} editable
+                            onSave={(r) => saveSentiment(item.id, r)} />
+                        </View>
+                      ) : null;
+                    })()}
                   </View>
                 )}
 

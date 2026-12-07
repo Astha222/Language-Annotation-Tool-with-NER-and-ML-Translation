@@ -9,6 +9,9 @@ import { useAuth } from '../context/AuthContext';
 import { exportPdf } from '../utils/pdfExport';
 import { parseEntities, entitiesToJson, entitiesToText } from '../utils/entities';
 import { makeSheet } from '../utils/xlsxSafe';
+import DocumentEditor, { saveWithReviewRule } from '../components/DocumentEditor';
+import { EditEntity, Span } from '../utils/entityEdit';
+import { SaveWhat } from '../components/EntityEditor';
 
 import { BACKEND_URL } from '../config';
 import { LANGUAGE_NAMES } from '../utils/languages';
@@ -143,6 +146,40 @@ export default function HistoryScreen() {
   const [expanded, setExpanded]       = useState<number | null>(null);
   const [toast, setToast]             = useState<{ msg: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  // Check and correct: the Annotate / Review editor on one saved entry (it loads the full entry itself)
+  const [correcting, setCorrecting]   = useState<number | null>(null);
+  const [correctDirty, setCorrectDirty] = useState(false);
+
+  // Leaving the editor with unsaved corrections asks first (web); returns false when the person stays.
+  const leaveEditor = () => {
+    if (correctDirty && Platform.OS === 'web' && typeof window !== 'undefined'
+      && !window.confirm('Your corrections are not saved. Close the editor anyway?')) return false;
+    setCorrecting(null); setCorrectDirty(false);
+    return true;
+  };
+  const toggleCard = (id: number) => {
+    if (correcting !== null && !leaveEditor()) return;
+    setExpanded(expanded === id ? null : id);
+  };
+  const toggleEditor = (id: number) => {
+    if (correcting === id) { leaveEditor(); return; }
+    if (correcting !== null && !leaveEditor()) return;
+    setCorrecting(id); setCorrectDirty(false);
+  };
+
+  // Same rule as the Review page: changed entities set the review status back to Pending, marking parts checked keeps it.
+  const saveCorrections = (item: Annotation) => async (entities: EditEntity[], checked: Span[], what: SaveWhat) => {
+    const saved = await saveWithReviewRule(item.id, token)(entities, checked, what);
+    if (what.entities) {
+      // a clipped (long) entry keeps its clipped list; the editor and Export read the full entry
+      if (!item.truncated) setAnnotations(prev => prev.map(a => (a.id === item.id ? { ...a, ner_tags: saved.ner_tags ?? null } : a)));
+      showToast('Corrections saved - the review status is Pending again', 'success');
+    }
+  };
+  const tagPiece = async (piece: string, lang: string): Promise<any[]> => {
+    const res = await axios.post(`${BACKEND_URL}/api/ner`, { text: piece, lang: lang || 'auto' }, authHeaders());
+    return res.data.entities || [];
+  };
 
   const showToast = (msg: string, type: 'success' | 'error' | 'info' = 'info') => {
     setToast({ msg, type });
@@ -170,6 +207,7 @@ export default function HistoryScreen() {
       await axios.delete(`${BACKEND_URL}/api/annotations/${id}`, authHeaders());
       setAnnotations(prev => prev.filter(a => a.id !== id));
       if (expanded === id) setExpanded(null);
+      if (correcting === id) { setCorrecting(null); setCorrectDirty(false); }
       showToast('Annotation deleted', 'success');
     } catch {
       showToast('Failed to delete annotation', 'error');
@@ -321,7 +359,7 @@ export default function HistoryScreen() {
                 return (
                   <View key={item.id} style={styles.card}>
                     {/* Card Header */}
-                    <TouchableOpacity onPress={() => setExpanded(isExpanded ? null : item.id)}>
+                    <TouchableOpacity onPress={() => toggleCard(item.id)}>
                       <View style={styles.cardHeader}>
                         <View style={styles.cardMeta}>
                           <Text style={styles.cardId}>#{item.id}</Text>
@@ -362,8 +400,31 @@ export default function HistoryScreen() {
                           </View>
                         ) : null}
 
+                        {/* Check and correct the entities in the editor (documents piece by piece, typed text by line or sentence) */}
+                        <TouchableOpacity style={[styles.correctBtn, correcting === item.id && styles.correctBtnOn]} onPress={() => toggleEditor(item.id)}>
+                          <Text style={[styles.correctBtnText, correcting === item.id && styles.correctBtnTextOn]}>
+                            {correcting === item.id ? 'Close the editor' : can('annotations.edit') ? 'Check and correct entities' : 'Look at the entities in the text'}
+                          </Text>
+                        </TouchableOpacity>
+                        {correcting === item.id ? (
+                          <View style={styles.section}>
+                            <DocumentEditor
+                              annotationId={item.id}
+                              token={token}
+                              editable={can('annotations.edit')}
+                              readOnlyNote="Correcting entities needs the permission to edit your own annotations. Ask the admin for it."
+                              onSave={saveCorrections(item)}
+                              onTagSentence={can('ner.run') ? tagPiece : undefined}
+                              onDirtyChange={setCorrectDirty}
+                            />
+                            {can('annotations.edit') ? (
+                              <Text style={styles.truncNote}>Saving corrected entities sets the review status back to Pending; marking parts as checked does not.</Text>
+                            ) : null}
+                          </View>
+                        ) : null}
+
                         {/* NER Tags */}
-                        {nerTags.length > 0 ? (
+                        {correcting === item.id ? null : nerTags.length > 0 ? (
                           <View style={styles.section}>
                             <Text style={styles.sectionLabel}>
                               Entities ({nerTags.length > MAX_ENTITIES_SHOWN ? `first ${MAX_ENTITIES_SHOWN} of ${nerTags.length}` : nerTags.length}{item.truncated ? '+' : ''})
@@ -627,6 +688,12 @@ const styles = StyleSheet.create({
     fontStyle: 'italic',
     marginBottom: 10,
   },
+  correctBtn: {
+    alignSelf: 'flex-start', borderWidth: 1.5, borderColor: '#7c3aed', borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8, marginTop: 12,
+  },
+  correctBtnOn: { backgroundColor: '#7c3aed' },
+  correctBtnText: { color: '#6d28d9', fontWeight: '700', fontSize: 13 },
+  correctBtnTextOn: { color: '#fff' },
   deleteBtn: {
     backgroundColor: '#ffebee',
     borderRadius: 8,

@@ -212,3 +212,48 @@ export function forSaving(list: EditEntity[]): EditEntity[] {
 export function allPlaced(raw: any[]): boolean {
   return raw.length > 0 && raw.every((e) => Number.isInteger(e?.start) && Number.isInteger(e?.end));
 }
+
+// ── finding things in a long text (Next doubt, Low score, Find a word) ──
+
+/** Below this model score an entity counts as uncertain ("Low score" in the editor). */
+export const LOW_SCORE = 0.6;
+
+/** An entity the model was not sure about and that no person has changed yet. */
+export const isLowScore = (e: EditEntity) => !e.manual && typeof e.score === 'number' && e.score < LOW_SCORE;
+
+/** Where `query` occurs in `text`, ignoring upper / lower case; at most `limit` places, not overlapping. */
+export function findAll(text: string, query: string, limit = 10000): Span[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const hay = text.toLowerCase();
+  const out: Span[] = [];
+  // toLowerCase keeps the length for the scripts this app reads; if it ever does not, offsets would be wrong, so search the text as it is.
+  const source = hay.length === text.length ? hay : text;
+  const needle = source === hay ? q : query.trim();
+  for (let at = source.indexOf(needle); at !== -1 && out.length < limit; at = source.indexOf(needle, at + needle.length)) {
+    out.push({ start: at, end: at + needle.length });
+  }
+  return out;
+}
+
+/** Index in `marks` (sorted by start, not overlapping) of the first mark that overlaps `unit`, or -1. */
+export function firstMarkIn(unit: Span, marks: Span[]): number {
+  let lo = 0, hi = marks.length;                       // first mark that ends after the unit starts
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (marks[mid].end <= unit.start) lo = mid + 1; else hi = mid; }
+  return lo < marks.length && marks[lo].start < unit.end ? lo : -1;
+}
+
+/**
+ * The next unit after `from` (going round to the start) that holds one of `marks`, with the first such mark; null when none does.
+ * The units need not be in text order (the cells of a column); `marks` must be sorted by start and not overlap.
+ */
+export function nextUnitWith(units: Span[], from: number, marks: Span[]): { unit: number; mark: number } | null {
+  const n = units.length;
+  if (!n || !marks.length) return null;
+  for (let k = 1; k <= n; k++) {
+    const i = (((from + k) % n) + n) % n;
+    const m = firstMarkIn(units[i], marks);
+    if (m !== -1) return { unit: i, mark: m };
+  }
+  return null;
+}
