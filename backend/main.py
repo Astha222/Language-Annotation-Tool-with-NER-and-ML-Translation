@@ -29,6 +29,7 @@ import training_export
 import access_policy
 import llm_provider
 import sentiment
+import payments
 
 # --- Load Environment Variables ---
 load_dotenv()
@@ -128,7 +129,7 @@ class UserDB(Base):
     role                = Column(String(20), default="user", nullable=False)   # "admin" | "user"
     is_active           = Column(Boolean, default=True, nullable=False)
     is_rented           = Column(Boolean, default=False, nullable=False)
-    rent_status         = Column(String(20), default="none", nullable=False)   # none | active | expired | suspended | revoked
+    rent_status         = Column(String(20), default="none", nullable=False)   # none | active | expired | suspended | revoked (see _rental_state)
     rent_expires_at     = Column(String(50), nullable=True)
     rent_amount         = Column(Float, default=0.0, nullable=False)
     rent_paid           = Column(Boolean, default=False, nullable=False)
@@ -138,6 +139,12 @@ class UserDB(Base):
     rent_used_analyses  = Column(Integer, default=0, nullable=False)
     rent_used_chars     = Column(Integer, default=0, nullable=False)
     rent_used_saves     = Column(Integer, default=0)                           # results saved by hand; never more than the analyses used
+    # The earliest unpaid installment, copied here by _refresh_dues so every request can judge access without another query
+    rent_due_at         = Column(String(50), nullable=True)     # when it is due (UTC, seconds)
+    rent_block_at       = Column(String(50), nullable=True)     # when the ID pauses if it is still unpaid (installment 1: at once)
+    rent_due_seq        = Column(Integer, nullable=True)        # "installment 2 ...
+    rent_due_count      = Column(Integer, nullable=True)        # ... of 3"
+    rent_due_paise      = Column(Integer, nullable=True)
     access_policy       = Column(String(30), default=access_policy.NO_ACCESS)  # see access_policy.py; empty or unknown = no access
     access_extras       = Column(Text, default="[]")                           # JSON list of extra permissions
     session_version     = Column(Integer, default=0)            # part of every login; "log out everywhere" increases it
@@ -182,6 +189,27 @@ class RentalLogDB(Base):
     expires_at    = Column(String(50), nullable=True)
     details       = Column(Text, nullable=True)
     created_at    = Column(String(50), nullable=False)
+
+class RentInstallmentDB(Base):
+    """One payment of a rented ID: the whole rent, or one part of it when the admin splits the rent into installments."""
+    __tablename__ = "rent_installments"
+    id           = Column(Integer, primary_key=True, index=True)
+    user_id      = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    plan_no      = Column(Integer, nullable=False, default=1)     # 1, 2, ... for each rental (or renewal) of this user
+    plan_name    = Column(String(60), nullable=True)
+    seq          = Column(Integer, nullable=False)                # installment seq of count
+    count        = Column(Integer, nullable=False)
+    amount_paise = Column(Integer, nullable=False)
+    due_at       = Column(String(50), nullable=False)             # UTC, seconds (compared as text with _now_s())
+    status       = Column(String(12), nullable=False, default="due")   # due | paid | cancelled (a later rental replaced it)
+    paid_at      = Column(String(50), nullable=True)
+    paid_via     = Column(String(12), nullable=True)              # razorpay | admin (cash, free, paid outside the app)
+    order_id     = Column(String(64), nullable=True, index=True)  # the Razorpay order; one order takes only one successful payment
+    payment_id   = Column(String(64), nullable=True)
+    marked_by    = Column(String(100), nullable=True)
+    note         = Column(String(300), nullable=True)
+    created_at   = Column(String(50), nullable=False)
+
 
 class ActivityLogDB(Base):
     """Who did what and when. It never holds the user's text, results or file names: only the action, languages and sizes."""
@@ -418,6 +446,11 @@ _USER_COLUMN_MIGRATIONS = [
     ("rent_used_analyses", "INTEGER DEFAULT 0"),
     ("rent_used_chars",    "INTEGER DEFAULT 0"),
     ("rent_used_saves",    "INTEGER DEFAULT 0"),
+    ("rent_due_at",        "VARCHAR(50)"),
+    ("rent_block_at",      "VARCHAR(50)"),
+    ("rent_due_seq",       "INTEGER"),
+    ("rent_due_count",     "INTEGER"),
+    ("rent_due_paise",     "INTEGER"),
     ("access_extras",      "TEXT"),
     ("session_version",    "INTEGER DEFAULT 0"),
     ("last_login_at",      "VARCHAR(50)"),
@@ -813,13 +846,115 @@ def _log_rental(
 
 
 def _rental_state(user: UserDB) -> str:
-    """none | active | expired | suspended | revoked, judged by the clock and not only by the stored status. Anything unclear is closed."""
+    """none | active | unpaid | expired | suspended | revoked, judged by the clock and not only by the stored status. Anything unclear is closed.
+
+    unpaid: the rental runs, but an installment is unpaid past its block time (the first one at once, a later one after the grace days)."""
     if not user.is_rented:
         return "none"
     if user.rent_status == "active":
+        now = datetime.now(timezone.utc)
         exp = _parse_iso_dt(user.rent_expires_at)
-        return "active" if exp is not None and datetime.now(timezone.utc) < exp else "expired"
+        if exp is None or now >= exp:
+            return "expired"
+        block = _parse_iso_dt(user.rent_block_at)
+        return "unpaid" if block is not None and now >= block else "active"
     return user.rent_status if user.rent_status in ("expired", "revoked") else "suspended"
+
+
+def _now_s() -> str:
+    """Now in UTC, whole seconds: the form of every installment time, so they can be compared as text in SQL too."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _utc_s(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _india_date(value: Optional[str]) -> str:
+    dt = _parse_iso_dt(value)
+    return dt.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %Y") if dt else "?"
+
+
+def _refresh_dues(db: Session, user: UserDB):
+    """Copy the earliest unpaid installment onto the account (not committed). An account without installments (a free rental, or one
+    from before online payment) keeps its paid flag as the admin set it."""
+    db.flush()
+    rows = db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == user.id, RentInstallmentDB.status != "cancelled").all()
+    due = sorted((r for r in rows if r.status == "due"), key=lambda r: r.due_at)
+    if due:
+        first = due[0]
+        user.rent_due_at, user.rent_due_seq, user.rent_due_count, user.rent_due_paise = first.due_at, first.seq, first.count, first.amount_paise
+        user.rent_block_at = min(_utc_s(payments.block_time(r.seq, _parse_iso_dt(r.due_at))) for r in due)
+    else:
+        user.rent_due_at = user.rent_block_at = user.rent_due_seq = user.rent_due_count = user.rent_due_paise = None
+    if rows:
+        user.rent_paid = not due
+
+
+def _make_schedule(db: Session, user: UserDB, start: datetime, duration_days: int, total_rupees: float, count: int,
+                   amounts: Optional[List[float]], paid_already: bool, actor: str, replace: bool) -> List["RentInstallmentDB"]:
+    """The installments of a new rental or renewal (not committed). Installment 1 is due at the start, so the ID works only once it is
+    paid, unless the admin says it was paid already (cash, free). replace: a fresh rental cancels the unpaid installments of earlier ones."""
+    try:
+        parts = payments.plan_amounts(total_rupees, count, amounts)
+        dates = payments.due_dates(start, duration_days, len(parts)) if parts else []
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if replace:
+        for r in db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == user.id, RentInstallmentDB.status == "due").all():
+            r.status, r.note = "cancelled", "Replaced by a new rental"
+    user.rent_amount = payments.rupees(sum(parts))
+    rows = []
+    if parts:
+        plan_no = (db.query(func.max(RentInstallmentDB.plan_no)).filter(RentInstallmentDB.user_id == user.id).scalar() or 0) + 1
+        now = _now_s()
+        for seq, (paise, due) in enumerate(zip(parts, dates), start=1):
+            row = RentInstallmentDB(
+                user_id=user.id, plan_no=plan_no, plan_name=user.rent_plan_name, seq=seq, count=len(parts), amount_paise=paise,
+                due_at=_utc_s(due), status="paid" if paid_already else "due", created_at=now,
+                **({"paid_at": now, "paid_via": "admin", "marked_by": actor, "note": "Marked paid by the admin when the rental was given"}
+                   if paid_already else {}),
+            )
+            db.add(row)
+            rows.append(row)
+    _refresh_dues(db, user)
+    return rows
+
+
+def _installment_label(seq: Optional[int], count: Optional[int], paise: Optional[int]) -> str:
+    amount = f"₹{payments.rupees(paise or 0):g}"
+    return f"The rent ({amount})" if (count or 1) == 1 else f"Installment {seq} of {count} ({amount})"
+
+
+def _payment_notice(user: UserDB) -> Optional[str]:
+    """The message about the next unpaid installment: before it is due, during the grace days, and once it has paused the ID."""
+    if not user.is_rented or not user.rent_due_at:
+        return None
+    now = datetime.now(timezone.utc)
+    due, block = _parse_iso_dt(user.rent_due_at), _parse_iso_dt(user.rent_block_at)
+    what = _installment_label(user.rent_due_seq, user.rent_due_count, user.rent_due_paise)
+    if block is not None and now >= block:
+        if (user.rent_due_seq or 1) == 1:
+            return f"{what} must be paid before your rented ID can be used. Pay it on the My Access page."
+        return f"{what} was due on {_india_date(user.rent_due_at)} and is still unpaid, so your rented ID is paused. Pay it on the My Access page to use it again."
+    if due is not None and now >= due:
+        return f"{what} was due on {_india_date(user.rent_due_at)}. Pay it by {_india_date(user.rent_block_at)} or your rented ID will be paused."
+    if due is not None and due - now <= timedelta(days=payments.notice_days()):
+        return f"{what} is due on {_india_date(user.rent_due_at)}. You can pay it now on the My Access page."
+    return None
+
+
+def _next_payment(user: UserDB) -> Optional[dict]:
+    if not user.is_rented or not user.rent_due_at:
+        return None
+    block = _parse_iso_dt(user.rent_block_at)
+    due = _parse_iso_dt(user.rent_due_at)
+    now = datetime.now(timezone.utc)
+    return {
+        "seq": user.rent_due_seq, "count": user.rent_due_count, "amount": payments.rupees(user.rent_due_paise or 0),
+        "due_at": user.rent_due_at, "block_at": user.rent_block_at,
+        "overdue": bool(due and now >= due and (user.rent_due_seq or 1) > 1), "blocking": bool(block and now >= block),
+    }
 
 
 def _sync_user_rental_expiry(user: UserDB, db: Session) -> bool:
@@ -844,6 +979,7 @@ ACCESS_MESSAGES = {
     "expired":   "Your rented ID has expired. You can see its status and request a renewal.",
     "suspended": "Your rented ID is suspended. Please contact the administrator.",
     "revoked":   "Your rented ID has been revoked. Please contact the administrator.",
+    "unpaid":    "Your rented ID is waiting for a payment. Open My Access to pay the installment that is due; the ID works again as soon as it is paid.",
 }
 
 
@@ -952,6 +1088,9 @@ def _rental_warning(user: UserDB, days_left: Optional[float]) -> Optional[str]:
         return None
     if _rental_state(user) != "active":
         return None
+    notice = _payment_notice(user)
+    if notice:
+        return notice
     if days_left is not None and days_left <= 3.0:
         if days_left < 1.0:
             return "Your rented ID expires in less than 24 hours. Request a renewal to avoid interruption."
@@ -984,13 +1123,14 @@ def _user_to_out(user: UserDB) -> dict:
         "rent_max_chars": user.rent_max_chars,
         "rent_used_analyses": int(user.rent_used_analyses or 0),
         "rent_used_chars": int(user.rent_used_chars or 0),
+        "rent_next_payment": _next_payment(user),
         "access_policy": user.access_policy if user.access_policy in access_policy.POLICIES else access_policy.NO_ACCESS,
         "access_policy_label": "Administrator" if _is_admin(user) else access_policy.label(user.access_policy),
         "is_owner": _is_admin(user),
         "portal_admin": _is_coadmin(user),
         "access_extras": list(access_policy.parse_extras(user.access_extras)),
         "access_state": _access_state(user),
-        "access_message": ACCESS_MESSAGES.get(_access_state(user)),
+        "access_message": (_payment_notice(user) or ACCESS_MESSAGES["unpaid"]) if _access_state(user) == "unpaid" else ACCESS_MESSAGES.get(_access_state(user)),
         "permissions": sorted(_permissions(user)),
         "can_request_rental": _can_request_rental(user),
         "signup_type": user.signup_type or "normal",
@@ -1074,6 +1214,7 @@ def _reserve_usage(user: UserDB, analyses: int, chars: int) -> bool:
     try:
         taken = db.query(UserDB).filter(
             UserDB.id == user.id, UserDB.is_rented.is_(True), UserDB.rent_status == "active",
+            or_(UserDB.rent_block_at.is_(None), UserDB.rent_block_at > _now_s()),
             or_(UserDB.rent_max_analyses.is_(None), UserDB.rent_max_analyses <= 0, used_a + analyses <= UserDB.rent_max_analyses),
             or_(UserDB.rent_max_chars.is_(None), UserDB.rent_max_chars <= 0, used_c + chars <= UserDB.rent_max_chars),
         ).update({UserDB.rent_used_analyses: used_a + analyses, UserDB.rent_used_chars: used_c + chars}, synchronize_session=False)
@@ -1306,6 +1447,7 @@ class UserOut(BaseModel):
     rent_max_chars: Optional[int] = None
     rent_used_analyses: int = 0
     rent_used_chars: int = 0
+    rent_next_payment: Optional[dict] = None    # the earliest unpaid installment (see _next_payment)
     access_policy: str = access_policy.NO_ACCESS
     access_policy_label: str = ""
     access_extras: List[str] = []
@@ -3621,6 +3763,8 @@ class AdminCreateUser(BaseModel):
     rent_paid:         bool = False
     rent_max_analyses: Optional[int] = None
     rent_max_chars:    Optional[int] = None
+    installments:      int = 1                    # the rent is paid in this many parts (see _make_schedule)
+    installment_amounts: Optional[List[float]] = None   # the admin's own amounts, one per installment; not given = equal parts
     access_policy:     str = access_policy.NO_ACCESS
     access_extras:     List[str] = []
 
@@ -3661,6 +3805,8 @@ class AdminRentGrant(BaseModel):
     access_extras:     Optional[List[str]] = None
     request_id:        Optional[int] = None       # the user's pending request the admin answered with this form
     admin_note:        Optional[str] = None       # shown to the user on that request
+    installments:      int = 1                    # the rent is paid in this many parts (see _make_schedule)
+    installment_amounts: Optional[List[float]] = None
 
 
 class AdminRentPatch(BaseModel):
@@ -3685,6 +3831,18 @@ class AdminRentalDecision(BaseModel):
     admin_note:        Optional[str] = None
     access_policy:     Optional[str] = None       # not given = keep the account's policy and extras
     access_extras:     Optional[List[str]] = None
+    installments:      int = 1
+    installment_amounts: Optional[List[float]] = None
+
+
+class PaymentVerifyBody(BaseModel):
+    razorpay_order_id:   str
+    razorpay_payment_id: str
+    razorpay_signature:  str
+
+
+class InstallmentMarkBody(BaseModel):
+    note: Optional[str] = None
 
 
 def _access_text(user: UserDB) -> str:
@@ -3731,7 +3889,45 @@ def _admin_user_out(db: Session, user: UserDB) -> dict:
     out["annotation_count"] = db.query(AnnotationDB).filter(AnnotationDB.user_id == user.id).count()
     pending = _pending_requests(db, [user.id]).get(user.id)
     out["pending_request"] = _rental_request_to_dict(pending, user) if pending else None
+    out["installments"] = [_installment_to_dict(r) for r in _installments_of(db, user.id)]
     return out
+
+
+def _installments_of(db: Session, user_id: int, with_cancelled: bool = False, limit: int = 60) -> list:
+    q = db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == user_id)
+    if not with_cancelled:
+        q = q.filter(RentInstallmentDB.status != "cancelled")
+    return q.order_by(RentInstallmentDB.plan_no.desc(), RentInstallmentDB.seq.asc()).limit(limit).all()
+
+
+def _installment_to_dict(r: "RentInstallmentDB", user: Optional[UserDB] = None) -> dict:
+    now = _now_s()
+    block = _utc_s(payments.block_time(r.seq, _parse_iso_dt(r.due_at)))
+    out = {
+        "id": r.id, "user_id": r.user_id, "plan_no": r.plan_no, "plan_name": r.plan_name, "seq": r.seq, "count": r.count,
+        "amount": payments.rupees(r.amount_paise), "due_at": r.due_at, "block_at": block, "status": r.status,
+        # The first installment is "due now" (the ID waits for it), never "overdue": that word is for a later one paid late
+        "overdue": r.status == "due" and r.seq > 1 and r.due_at <= now, "paid_at": r.paid_at, "paid_via": r.paid_via,
+        "payment_id": r.payment_id, "order_id": r.order_id, "marked_by": r.marked_by, "note": r.note, "created_at": r.created_at,
+    }
+    if user is not None:
+        out["username"] = user.username
+    return out
+
+
+def _mark_all(db: Session, user: UserDB, paid: bool, actor: str):
+    """The admin's Paid / Unpaid switch on an account with installments (not committed). Paid: every unpaid installment is marked paid
+    by the admin. Unpaid: only what the admin marked paid opens again; money that came in online is never undone here."""
+    now = _now_s()
+    rows = db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == user.id, RentInstallmentDB.status != "cancelled").all()
+    for r in rows:
+        if paid and r.status == "due":
+            r.status, r.paid_at, r.paid_via, r.marked_by, r.note = "paid", now, "admin", actor, "Marked paid by the admin"
+        elif not paid and r.status == "paid" and r.paid_via == "admin":
+            r.status, r.paid_at, r.paid_via, r.marked_by, r.note = "due", None, None, actor, "Marked unpaid by the admin"
+    if not paid and not any(r.status == "due" for r in rows):
+        raise HTTPException(status_code=400, detail="Every installment of this rental was paid online. Refunds are made in the Razorpay dashboard.")
+    _refresh_dues(db, user)
 
 
 def _sync_all_active_rentals(db: Session):
@@ -3826,6 +4022,127 @@ def create_rental_request(
     return _rental_request_to_dict(row, current_user)
 
 
+def _record_payment(db: Session, inst: "RentInstallmentDB", payment_id: str, via_webhook: bool) -> bool:
+    """Mark an installment paid by Razorpay, once. One UPDATE checks and changes it, so the browser and the webhook arriving at the same
+    moment record it a single time. Returns True if this call recorded it. Commits."""
+    now = _now_s()
+    was_cancelled = inst.status == "cancelled"
+    note = "Paid after this installment was cancelled: refund it in Razorpay or count it towards the new rental" if was_cancelled else None
+    taken = db.query(RentInstallmentDB).filter(RentInstallmentDB.id == inst.id, RentInstallmentDB.status != "paid").update(
+        {RentInstallmentDB.status: "paid", RentInstallmentDB.paid_at: now, RentInstallmentDB.paid_via: "razorpay",
+         RentInstallmentDB.payment_id: payment_id[:64], RentInstallmentDB.note: note}, synchronize_session=False)
+    if not taken:
+        db.rollback()
+        return False
+    user = db.query(UserDB).filter(UserDB.id == inst.user_id).first()
+    if user is not None:
+        db.refresh(inst)
+        _refresh_dues(db, user)
+        _log_rental(db, user, action="payment_received", actor="razorpay" if via_webhook else user.username,
+                    amount=payments.rupees(inst.amount_paise), paid=user.rent_paid, expires_at=user.rent_expires_at,
+                    details=f"{_installment_label(inst.seq, inst.count, inst.amount_paise)} paid online ({payment_id[:64]})"
+                            + (" after it was cancelled" if was_cancelled else ""))
+    db.commit()
+    if user is not None:
+        _log_activity(user.id, user.username, "rental.payment", actor="razorpay" if via_webhook else user.username, ref_id=inst.id,
+                      details=f"₹{payments.rupees(inst.amount_paise):g}")
+    return True
+
+
+@app.get("/api/rental/payments")
+def my_rental_payments(db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    """The user's installments (paid, due and cancelled) and whether online payment is set up. Open in every access state: an ID that
+    waits for its payment must be able to pay."""
+    return {
+        "installments": [_installment_to_dict(r) for r in _installments_of(db, current_user.id, with_cancelled=True, limit=120)],
+        "next_payment": _next_payment(current_user),
+        "payments": payments.public_config(),
+    }
+
+
+@app.post("/api/rental/installments/{inst_id}/pay")
+def start_installment_payment(inst_id: int, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    """A Razorpay order for one of the user's own unpaid installments; the browser opens Razorpay Checkout with it. An order made before
+    for the same installment is used again, so paying twice (two tabs) is not possible: Razorpay takes one payment per order."""
+    inst = db.query(RentInstallmentDB).filter(RentInstallmentDB.id == inst_id, RentInstallmentDB.user_id == current_user.id).first()
+    if inst is None:
+        raise HTTPException(status_code=404, detail="Installment not found.")
+    if inst.status != "due":
+        raise HTTPException(status_code=409, detail="This installment is already paid." if inst.status == "paid" else "This installment was cancelled.")
+    if current_user.is_active is False or current_user.rent_status == "revoked":
+        raise HTTPException(status_code=403, detail="This rented ID cannot take payments. Please contact the administrator.")
+    if not payments.enabled():
+        raise HTTPException(status_code=503, detail="Online payment is not set up on this server. Pay the administrator, who will mark it paid.")
+    if not inst.order_id:
+        try:
+            order = payments.create_order(inst.amount_paise, receipt=f"rent-{inst.id}",
+                                          notes={"installment_id": str(inst.id), "user_id": str(current_user.id)})
+        except payments.PaymentError as e:
+            logger.warning(f"Razorpay order for installment {inst.id} failed: {e}")
+            raise HTTPException(status_code=502, detail=str(e))
+        inst.order_id = order["id"][:64]
+        db.commit()
+        db.refresh(inst)
+    email = (current_user.email or "")
+    return {
+        "key_id": payments.keys()[0], "order_id": inst.order_id, "amount": inst.amount_paise, "currency": payments.CURRENCY,
+        "name": "Language Annotation Tool",
+        "description": f"{inst.plan_name or 'Rented ID'} - {_installment_label(inst.seq, inst.count, inst.amount_paise)}"[:250],
+        "prefill": {"name": current_user.username, **({"email": email} if email and not email.endswith(".local") else {})},
+        "test_mode": payments.test_mode(),
+    }
+
+
+@app.post("/api/rental/payments/verify")
+def verify_installment_payment(body: PaymentVerifyBody, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    """The browser's proof after Razorpay Checkout: the signature over order id and payment id, made with the key secret only Razorpay and
+    this server know. Without a valid signature nothing changes."""
+    if not payments.checkout_signature_ok(body.razorpay_order_id, body.razorpay_payment_id, body.razorpay_signature):
+        logger.warning(f"Payment signature check failed for user {current_user.id}")
+        raise HTTPException(status_code=400, detail="The payment could not be verified. If money was taken, it will be matched automatically or the administrator can check it.")
+    inst = db.query(RentInstallmentDB).filter(RentInstallmentDB.order_id == body.razorpay_order_id,
+                                              RentInstallmentDB.user_id == current_user.id).first()
+    if inst is None:
+        raise HTTPException(status_code=404, detail="This payment does not belong to one of your installments.")
+    _record_payment(db, inst, body.razorpay_payment_id, via_webhook=False)
+    db.refresh(current_user)
+    db.refresh(inst)
+    return {"installment": _installment_to_dict(inst), "account": _user_to_out(current_user)}
+
+
+@app.post("/api/payments/razorpay/webhook")
+async def razorpay_webhook(request: Request):
+    """Razorpay calls this after a payment (set it up in Dashboard > Webhooks, events payment.captured and order.paid). It records a
+    payment even when the user's browser closed before it could report it. No login: the signature with RAZORPAY_WEBHOOK_SECRET is the proof."""
+    if not payments.webhook_secret():
+        raise HTTPException(status_code=503, detail="Webhook not configured.")
+    body = await request.body()
+    if not payments.webhook_signature_ok(body, request.headers.get("X-Razorpay-Signature", "")):
+        raise HTTPException(status_code=400, detail="Bad signature.")
+    try:
+        event = json.loads(body)
+        payment = (event.get("payload") or {}).get("payment", {}).get("entity") or {}
+    except (ValueError, AttributeError):
+        return {"status": "ignored"}
+    if event.get("event") not in ("payment.captured", "order.paid") or not payment.get("order_id") or not payment.get("id"):
+        return {"status": "ignored"}
+
+    def record() -> str:
+        db = SessionLocal()
+        try:
+            inst = db.query(RentInstallmentDB).filter(RentInstallmentDB.order_id == payment["order_id"]).first()
+            if inst is None:
+                return "unknown order"
+            if int(payment.get("amount") or 0) != inst.amount_paise:
+                logger.error(f"Razorpay webhook: amount {payment.get('amount')} does not match installment {inst.id} ({inst.amount_paise}); not recorded")
+                return "amount mismatch"
+            return "recorded" if _record_payment(db, inst, str(payment["id"]), via_webhook=True) else "already recorded"
+        finally:
+            db.close()
+
+    return {"status": await asyncio.to_thread(record)}
+
+
 @app.get("/api/admin/overview")
 def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(require_admin)):
     _sync_all_active_rentals(db)
@@ -3836,7 +4153,7 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
     admin_users = sum(1 for u in users if _is_admin(u))
     coadmin_users = sum(1 for u in users if _is_coadmin(u))
     rented_users = [u for u in users if u.is_rented]
-    rented_active = sum(1 for u in rented_users if u.rent_status == "active")
+    rented_active = sum(1 for u in rented_users if _rental_state(u) == "active")
     rented_expired = sum(1 for u in rented_users if u.rent_status == "expired")
     rented_suspended = sum(1 for u in rented_users if u.rent_status == "suspended")
     rented_revoked = sum(1 for u in rented_users if u.rent_status == "revoked")
@@ -3845,8 +4162,14 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
         1 for u in rented_users
         if u.rent_status == "active" and (_rental_days_left(u) is not None and _rental_days_left(u) <= 3.0)
     )
-    revenue_paid = round(sum(float(u.rent_amount or 0.0) for u in rented_users if u.rent_paid), 2)
-    revenue_unpaid = round(sum(float(u.rent_amount or 0.0) for u in rented_users if not u.rent_paid), 2)
+    # Money from installments, plus rentals from before installments (or free ones), which only have the admin's paid flag
+    planned_ids = {r[0] for r in db.query(RentInstallmentDB.user_id).distinct().all()}
+    paid_paise = db.query(func.coalesce(func.sum(RentInstallmentDB.amount_paise), 0)).filter(RentInstallmentDB.status == "paid").scalar()
+    due_paise = db.query(func.coalesce(func.sum(RentInstallmentDB.amount_paise), 0)).filter(RentInstallmentDB.status == "due").scalar()
+    old_style = [u for u in rented_users if u.id not in planned_ids]
+    revenue_paid = round(payments.rupees(paid_paise) + sum(float(u.rent_amount or 0.0) for u in old_style if u.rent_paid), 2)
+    revenue_unpaid = round(payments.rupees(due_paise) + sum(float(u.rent_amount or 0.0) for u in old_style if not u.rent_paid), 2)
+    rented_unpaid = sum(1 for u in rented_users if _rental_state(u) == "unpaid")
     pending_requests = db.query(RentalRequestDB).filter(RentalRequestDB.status == "pending").count()
     total_annotations = db.query(AnnotationDB).count()
     pending_reviews = db.query(AnnotationDB).filter(AnnotationDB.review_status == "pending").count()
@@ -3868,6 +4191,7 @@ def admin_overview(db: Session = Depends(get_db), _admin: UserDB = Depends(requi
         "accounts_waiting": waiting,
         "revenue_paid": revenue_paid,
         "revenue_unpaid": revenue_unpaid,
+        "rented_unpaid": rented_unpaid,
         "pending_rent_requests": pending_requests,
         "total_annotations": total_annotations,
         "annotations_pending_review": pending_reviews,
@@ -3892,6 +4216,10 @@ def admin_list_users(
         .all()
     )
     pending = _pending_requests(db)
+    plans = {}                                       # each account's installments, in one query
+    for r in (db.query(RentInstallmentDB).filter(RentInstallmentDB.status != "cancelled")
+              .order_by(RentInstallmentDB.plan_no.desc(), RentInstallmentDB.seq.asc()).all()):
+        plans.setdefault(r.user_id, []).append(_installment_to_dict(r))
     q = search.strip().lower()
     items = []
     for u in users:
@@ -3899,6 +4227,7 @@ def admin_list_users(
             continue
         out = _user_to_out(u)
         out["annotation_count"] = int(counts.get(u.id, 0))
+        out["installments"] = plans.get(u.id, [])[:60]
         out["pending_request"] = _rental_request_to_dict(pending[u.id], u) if u.id in pending else None
         if filter == "pending" and out["access_state"] != "pending":
             continue
@@ -3913,6 +4242,8 @@ def admin_list_users(
         if filter == "expired" and not (out["is_rented"] and out["rent_status"] == "expired"):
             continue
         if filter == "admins" and out["role"] != "admin":
+            continue
+        if filter == "payment" and not out["rent_next_payment"]:
             continue
         items.append(out)
     return {"total": len(items), "users": items}
@@ -4007,6 +4338,8 @@ def admin_create_user(
     db.add(new_user)
     db.flush()
     if body.is_rented:
+        _make_schedule(db, new_user, now, body.duration_days, new_user.rent_amount, body.installments, body.installment_amounts,
+                       bool(body.rent_paid), admin.username, replace=False)
         _log_rental(
             db, new_user, action="generated", actor=admin.username,
             duration_days=body.duration_days, amount=new_user.rent_amount,
@@ -5798,6 +6131,7 @@ def admin_delete_user(
     _delete_items(db, [r[0] for r in db.query(SharedAnnotationDB.id).filter(SharedAnnotationDB.owner_id == user_id)])     # their work, shared or not
     db.query(RentalLogDB).filter(RentalLogDB.user_id == user_id).delete()
     db.query(RentalRequestDB).filter(RentalRequestDB.user_id == user_id).delete()
+    db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == user_id).delete()
     db.query(JobDB).filter(JobDB.user_id == user_id).delete()
     # Keep the record of what happened, but never attach it to a later account that gets the same number (SQLite can reuse it)
     db.query(ActivityLogDB).filter(ActivityLogDB.user_id == user_id).update({ActivityLogDB.user_id: None}, synchronize_session=False)
@@ -5854,10 +6188,6 @@ def admin_grant_or_renew_rent(
         target.rent_plan_name = body.plan_name.strip()[:60] or f"{body.duration_days} Days"
     elif not target.rent_plan_name:
         target.rent_plan_name = f"{body.duration_days} Days"
-    if body.rent_amount is not None:
-        target.rent_amount = float(max(0.0, body.rent_amount))
-    if body.rent_paid is not None:
-        target.rent_paid = body.rent_paid
     if body.rent_max_analyses is not None:
         target.rent_max_analyses = body.rent_max_analyses if body.rent_max_analyses > 0 else None
     if body.rent_max_chars is not None:
@@ -5868,6 +6198,10 @@ def admin_grant_or_renew_rent(
         target.rent_used_saves = 0
     change = _set_access(target, body.access_policy, body.access_extras)
     _check_rental_setup(target)
+    # The new period is paid for from its start: now for a fresh rental, the old end date for an extension
+    total = float(max(0.0, body.rent_amount)) if body.rent_amount is not None else float(target.rent_amount or 0.0)
+    _make_schedule(db, target, base_dt, body.duration_days, total, body.installments, body.installment_amounts,
+                   bool(body.rent_paid), admin.username, replace=body.mode != "extend")
 
     action = "renewed" if (was_rented and body.mode == "extend") else "granted"
     details = body.details or f"{action.title()} for {body.duration_days} days ({target.rent_plan_name})"
@@ -5915,6 +6249,9 @@ def admin_update_rent(
         # It stays a rented ID: turning it back into a normal account would remove its limits. Only a new rental opens it again.
         target.rent_status = "revoked"
         target.rent_expires_at = None
+        for r in db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == target.id, RentInstallmentDB.status == "due").all():
+            r.status, r.note = "cancelled", "The rental was revoked"
+        _refresh_dues(db, target)
         _log_rental(db, target, action="revoked", actor=admin.username, details=body.details or "Rental revoked by admin")
         db.commit()
         db.refresh(target)
@@ -5923,10 +6260,16 @@ def admin_update_rent(
         return _admin_user_out(db, target)
 
     log_action = "limits_updated"
+    planned = db.query(RentInstallmentDB).filter(RentInstallmentDB.user_id == target.id, RentInstallmentDB.status != "cancelled").all()
+    if body.rent_amount is not None and planned and payments.to_paise(body.rent_amount) != payments.to_paise(target.rent_amount or 0):
+        raise HTTPException(status_code=400, detail="This rental has an installment plan. Use Rent / Renew to give a new amount.")
     if body.rent_paid is not None:
-        target.rent_paid = body.rent_paid
         log_action = "payment_updated"
-    if body.rent_amount is not None:
+        if planned:
+            _mark_all(db, target, body.rent_paid, admin.username)
+        else:
+            target.rent_paid = body.rent_paid
+    if body.rent_amount is not None and not planned:
         target.rent_amount = float(max(0.0, body.rent_amount))
         log_action = "payment_updated"
     if body.rent_status is not None:
@@ -6019,9 +6362,9 @@ def admin_decide_rental_request(
         target.rent_status = "active"
         target.rent_expires_at = new_exp
         target.rent_plan_name = (body.plan_name or req_row.plan_name or f"{days} Days").strip()[:60]
-        target.rent_amount = float(body.rent_amount if body.rent_amount is not None else req_row.offered_amount or 0.0)
-        if body.rent_paid is not None:
-            target.rent_paid = body.rent_paid
+        extending = base_dt > now
+        _make_schedule(db, target, base_dt, days, float(body.rent_amount if body.rent_amount is not None else req_row.offered_amount or 0.0),
+                       body.installments, body.installment_amounts, bool(body.rent_paid), admin.username, replace=not extending)
         max_a = body.rent_max_analyses if body.rent_max_analyses is not None else req_row.requested_max_analyses
         max_c = body.rent_max_chars if body.rent_max_chars is not None else req_row.requested_max_chars
         target.rent_max_analyses = max_a if (max_a and max_a > 0) else None
@@ -6060,6 +6403,88 @@ def admin_list_rental_logs(
         q = q.filter(RentalLogDB.user_id == user_id)
     logs = q.order_by(RentalLogDB.id.desc()).limit(limit).all()
     return {"logs": [_rental_log_to_dict(l) for l in logs]}
+
+
+@app.get("/api/admin/payments")
+def admin_list_payments(
+    status: str = "all",
+    user_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    admin: UserDB = Depends(require_admin),
+):
+    """Every installment (status: due, overdue, paid, cancelled or all) with the totals collected and still due."""
+    q = db.query(RentInstallmentDB)
+    if user_id is not None:
+        q = q.filter(RentInstallmentDB.user_id == user_id)
+    now = _now_s()
+    if status in ("due", "paid", "cancelled"):
+        q = q.filter(RentInstallmentDB.status == status)
+    elif status == "overdue":
+        q = q.filter(RentInstallmentDB.status == "due", RentInstallmentDB.seq > 1, RentInstallmentDB.due_at <= now)
+    order = RentInstallmentDB.paid_at.desc() if status == "paid" else RentInstallmentDB.due_at.asc()
+    rows = q.order_by(order, RentInstallmentDB.id.desc()).limit(300).all()
+    users = {u.id: u for u in db.query(UserDB).filter(UserDB.id.in_({r.user_id for r in rows})).all()} if rows else {}
+    totals = {}
+    for key, cond in (("paid", RentInstallmentDB.status == "paid"), ("due", RentInstallmentDB.status == "due")):
+        tq = db.query(func.coalesce(func.sum(RentInstallmentDB.amount_paise), 0), func.count(RentInstallmentDB.id)).filter(cond)
+        if user_id is not None:
+            tq = tq.filter(RentInstallmentDB.user_id == user_id)
+        paise, n = tq.one()
+        totals[key] = {"amount": payments.rupees(paise), "count": int(n)}
+    oq = db.query(func.count(RentInstallmentDB.id)).filter(RentInstallmentDB.status == "due", RentInstallmentDB.seq > 1, RentInstallmentDB.due_at <= now)
+    totals["overdue"] = {"count": int((oq.filter(RentInstallmentDB.user_id == user_id) if user_id is not None else oq).scalar())}
+    return {
+        "installments": [_installment_to_dict(r, users.get(r.user_id)) for r in rows],
+        "totals": totals,
+        "payments": payments.public_config(),
+        "grace_days": payments.grace_days(),
+        "notice_days": payments.notice_days(),
+    }
+
+
+def _admin_installment(db: Session, admin: UserDB, inst_id: int) -> tuple:
+    inst = db.query(RentInstallmentDB).filter(RentInstallmentDB.id == inst_id).first()
+    if inst is None:
+        raise HTTPException(status_code=404, detail="Installment not found.")
+    target = db.query(UserDB).filter(UserDB.id == inst.user_id).first()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    _guard_target(admin, target)
+    return inst, target
+
+
+@app.post("/api/admin/installments/{inst_id}/mark-paid")
+def admin_mark_installment_paid(inst_id: int, body: InstallmentMarkBody, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Paid outside the app (cash, bank transfer, free). The ID opens at once if this was what kept it closed."""
+    inst, target = _admin_installment(db, admin, inst_id)
+    if inst.status != "due":
+        raise HTTPException(status_code=409, detail=f"This installment is {inst.status}.")
+    inst.status, inst.paid_at, inst.paid_via, inst.marked_by = "paid", _now_s(), "admin", admin.username
+    inst.note = (body.note or "").strip()[:300] or "Marked paid by the admin"
+    _refresh_dues(db, target)
+    _log_rental(db, target, action="payment_marked", actor=admin.username, amount=payments.rupees(inst.amount_paise), paid=target.rent_paid,
+                expires_at=target.rent_expires_at, details=f"{_installment_label(inst.seq, inst.count, inst.amount_paise)} marked paid: {inst.note}")
+    db.commit()
+    _log_activity(target.id, target.username, "admin.installment_paid", actor=admin.username, ref_id=inst.id)
+    db.refresh(inst)
+    return _installment_to_dict(inst, target)
+
+
+@app.post("/api/admin/installments/{inst_id}/mark-unpaid")
+def admin_mark_installment_unpaid(inst_id: int, db: Session = Depends(get_db), admin: UserDB = Depends(require_admin)):
+    """Undo the admin's own "paid" mark. A payment made online cannot be undone here: refunds are made in the Razorpay dashboard."""
+    inst, target = _admin_installment(db, admin, inst_id)
+    if inst.status != "paid" or inst.paid_via != "admin":
+        raise HTTPException(status_code=409, detail="Only an installment the admin marked paid can be marked unpaid again.")
+    inst.status, inst.paid_at, inst.paid_via, inst.marked_by, inst.note = "due", None, None, admin.username, "Marked unpaid by the admin"
+    _refresh_dues(db, target)
+    _log_rental(db, target, action="payment_unmarked", actor=admin.username, amount=payments.rupees(inst.amount_paise), paid=target.rent_paid,
+                expires_at=target.rent_expires_at, details=f"{_installment_label(inst.seq, inst.count, inst.amount_paise)} marked unpaid")
+    db.commit()
+    _log_activity(target.id, target.username, "admin.installment_unpaid", actor=admin.username, ref_id=inst.id)
+    _stop_jobs_without_access(target.id)
+    db.refresh(inst)
+    return _installment_to_dict(inst, target)
 
 
 ADMIN_PREVIEW_CHARS = 200

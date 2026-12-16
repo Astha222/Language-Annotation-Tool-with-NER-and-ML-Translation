@@ -7,6 +7,7 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { BACKEND_URL } from '../config';
 import ChangePassword from '../components/ChangePassword';
+import RentPayments from '../components/RentPayments';
 
 interface RentalRequestItem {
   id: number;
@@ -155,14 +156,14 @@ export default function RentalScreen() {
           <View style={[
             styles.statusPill,
             isRented && user?.rent_status === 'active' ? styles.pillActive :
-            isRented && user?.rent_status === 'expired' ? styles.pillExpired : styles.pillStandard,
+            isRented && (user?.rent_status === 'expired' || user?.rent_status === 'unpaid') ? styles.pillExpired : styles.pillStandard,
           ]}>
             <Text style={[
               styles.statusPillText,
               isRented && user?.rent_status === 'active' ? styles.textActive :
-              isRented && user?.rent_status === 'expired' ? styles.textExpired : styles.textStandard,
+              isRented && (user?.rent_status === 'expired' || user?.rent_status === 'unpaid') ? styles.textExpired : styles.textStandard,
             ]}>
-              {isRented ? `RENTED · ${(user?.rent_status || 'active').toUpperCase()}`
+              {isRented ? `RENTED · ${user?.rent_status === 'unpaid' ? 'PAYMENT DUE' : (user?.rent_status || 'active').toUpperCase()}`
                 : user?.access_state === 'pending' ? 'WAITING FOR APPROVAL' : 'STANDARD ACCOUNT'}
             </Text>
           </View>
@@ -177,6 +178,7 @@ export default function RentalScreen() {
           Access policy: {user?.access_policy_label || 'No access'}.{' '}
           {user?.permissions?.length
             ? `You can: ${user.permissions.map((p) => PERMISSION_LABELS[p] || p).join(', ')}.`
+            : user?.access_state === 'unpaid' ? 'Your features open as soon as the payment below is made.'
             : 'No feature is open for you right now. Press Refresh below to check again.'}
         </Text>
         <Text style={[styles.standardDesc, { marginTop: 6, marginBottom: 10 }]}>
@@ -211,7 +213,7 @@ export default function RentalScreen() {
             <View style={styles.statBox}>
               <Text style={styles.statLabel}>Rent & Payment</Text>
               <Text style={[styles.statValue, { color: user?.rent_paid ? '#16a34a' : '#ec4899' }]}>
-                ₹{user?.rent_amount ?? 0} · {user?.rent_paid ? 'Paid' : 'Unpaid'}
+                ₹{user?.rent_amount ?? 0} · {user?.rent_paid ? 'Paid' : user?.rent_next_payment ? `₹${user.rent_next_payment.amount} due` : 'Unpaid'}
               </Text>
             </View>
           </View>
@@ -255,6 +257,10 @@ export default function RentalScreen() {
           </View>
         ) : null}
       </View>
+
+      {isRented ? (
+        <RentPayments token={token} username={user?.username || ''} onPaid={refreshUser} showToast={showToast} />
+      ) : null}
 
       {sharedWork.length ? (
         <View style={styles.card}>
