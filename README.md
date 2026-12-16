@@ -29,7 +29,7 @@ private history, and export everything.
 | Sentiment analysis | Positive / neutral / negative for the whole text and for each sentence, with a *mixed* flag; correct the labels by hand on the Annotate and Review pages; saved and exported (typed text only for now, not uploaded documents) |
 | Entity correction | Fix the model's entities by hand, one sentence at a time (change, add, remove, mark as doubtful, new labels), on the Annotate and Review pages |
 | History and export | Per-user history; export to JSON, CSV, Excel, TXT, XML or PDF; training formats CoNLL/BIO and JSONL |
-| Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; co-admins chosen by the admin; rented IDs with limits; failed-login limit |
+| Accounts | Registration, login (JWT), per-user data; the admin approves accounts and chooses what each one can do; co-admins chosen by the admin; rented IDs with limits, paid online (Razorpay) in one payment or installments; failed-login limit |
 
 ## Requirements
 
@@ -83,6 +83,8 @@ Everything is set in `backend/.env`; [`backend/.env.example`](backend/.env.examp
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ADMIN_EMAIL` | **The one and only admin** is the account named by `ADMIN_USERNAME`; if it is empty, nobody is admin. The account is created at startup with `ADMIN_PASSWORD` (8-72 bytes; the email is optional). If the username is already registered, that account becomes admin only when `ADMIN_PASSWORD` is its password; otherwise the server logs an error and changes no role. Once the admin is in place, any other admin becomes a normal user. The admin panel and the API cannot create or promote another admin, and nobody can register the admin's username or email. Changing `ADMIN_PASSWORD` does not change an existing admin's password: change it in *My Access*, or run `python reset_admin_password.py` to set it to `ADMIN_PASSWORD` (Docker: the container reads `.env` only when it is created, so run `docker compose up -d backend` after editing it, then `docker compose exec backend python reset_admin_password.py`). These settings belong to one installation: anyone who clones the repository gets their own database and their own admin, never access to yours |
 | `OPEN_REGISTRATION_POLICY`, `OPEN_REGISTRATION_EXTRAS` | What a *normal account* can do as soon as it registers: a policy (`none`, `viewer`, `ner`, `translate`, `annotator`; default `annotator`) and extras (default `documents.upload,export.use`). `none` makes every new account wait for the admin's approval, as before 6 Dec. A wrong value is logged and means no access |
 | `NORMAL_DAILY_MAX_ANALYSES`, `NORMAL_DAILY_MAX_CHARS` | Daily limit of a normal account per India-time day (default 50 analyses and 200,000 characters; `0` = no limit). Rented IDs have their own limits; the admin and co-admins have none |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` | Online payment of rented IDs through Razorpay (see [Paying for a rented ID](#paying-for-a-rented-id)). Without the keys the admin marks payments by hand. `rzp_test_` keys take pretend payments only |
+| `RENT_GRACE_DAYS`, `RENT_NOTICE_DAYS` | Days a later installment may be late before the ID is paused (default 3), and days before a due date that the user sees a notice (default 3) |
 | `LOGIN_MAX_FAILURES`, `LOGIN_MAX_FAILURES_PER_IP`, `LOGIN_WINDOW_SECONDS` | Failed-login limit: after 5 wrong passwords for one username from one address, or 30 from one address, that address waits until 15 minutes have passed since the oldest failure (also with the right password). Counted in the server's memory. Behind a reverse proxy set `FORWARDED_ALLOW_IPS` so the server sees each visitor's address (the deploy files do this) |
 | `TRANSLATION_PROVIDERS` | Which translators to use, in order (default `azure,local`) |
 | `AZURE_TRANSLATOR_KEY`, `AZURE_TRANSLATOR_REGION` | Optional Azure AI Translator |
@@ -118,6 +120,22 @@ Every account has only the access the administrator gives it (least privilege). 
   cannot pass the limit, and it is given back if the work fails or is cancelled. Each analysis can be saved once as a new entry.
 * **Expired** IDs can log in, see their status and ask for a renewal. **Suspended** and **revoked** IDs only see their status. A revoked ID opens again only with a new rental.
   When the admin takes access away, that account's running document jobs stop.
+
+### Paying for a rented ID
+
+* When the admin approves a rental (Rent / Renew, Approve, or Generate Rental ID) they choose **one payment or 2-12 installments**. The amount is split equally
+  (the paise that do not divide go to the first installment) and the admin may change each part. Installment 1 is due at the start; the others are spread
+  evenly over the days (30 days in 3 parts: day 0, 10 and 20). An extension is paid from the old end date, so the paid period keeps running.
+* **The ID starts only after installment 1 is paid** (state `unpaid`, shown as *Payment due*). A later installment shows a notice `RENT_NOTICE_DAYS` before its
+  due date; once due, the user has `RENT_GRACE_DAYS` more days, then the ID is paused until it is paid. Paying opens it at once.
+* **Online payment (Razorpay)**: *My Access* lists every installment with a *Pay* button. The server creates a Razorpay order for the installment's amount
+  (the browser never chooses the amount; one order per installment, so it cannot be paid twice), Razorpay Checkout takes UPI, card or net banking, and the
+  server records the payment only with Razorpay's signature (HMAC-SHA256 with the key secret). With `RAZORPAY_WEBHOOK_SECRET` set and a webhook
+  (`https://<API_DOMAIN>/api/payments/razorpay/webhook`, events `payment.captured` and `order.paid`) the payment is also recorded when the browser closes too early.
+  Paid installments have a printable receipt. Card and UPI details never reach this app. Razorpay's automatic capture must stay on (the default).
+* **Cash or free**: the admin ticks *Paid already* when giving the rental, or uses *Admin Panel > Payments > Mark paid* (and can undo only their own mark;
+  online payments are refunded in the Razorpay dashboard). A rental of ₹0 has nothing to pay. Rentals from before this feature keep their *Paid* flag as it was.
+* *Admin Panel > Payments* shows what came in, what is due and what is overdue. A fresh rental cancels the unpaid installments of the previous one; revoking cancels them too.
 * **Activity log** (table `activity_logs`): who did what and when, with languages and sizes. It never stores text, results or file names.
   User activity is deleted after 180 days and admin actions after one year (at startup and once a day). The last login is kept with the account.
   Registration and *My Access* tell users what the admin can see. The admin's list of saved work shows previews of up to 200 characters.

@@ -3,6 +3,16 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
 import { BACKEND_URL } from '../config';
 
+export interface NextPayment {
+  seq: number;
+  count: number;
+  amount: number;
+  due_at: string;
+  block_at: string;
+  overdue: boolean;      // past its due date
+  blocking: boolean;     // the ID is paused until it is paid
+}
+
 export interface AuthUser {
   id: number;
   username: string;
@@ -25,10 +35,11 @@ export interface AuthUser {
   rent_max_chars?: number | null;
   rent_used_analyses?: number;
   rent_used_chars?: number;
+  rent_next_payment?: NextPayment | null;   // the earliest unpaid installment of a rented ID
   access_policy?: string;
   access_policy_label?: string;
   access_extras?: string[];
-  access_state?: 'active' | 'pending' | 'expired' | 'suspended' | 'revoked' | 'disabled';
+  access_state?: 'active' | 'pending' | 'unpaid' | 'expired' | 'suspended' | 'revoked' | 'disabled';
   access_message?: string | null;
   permissions?: string[];
   can_request_rental?: boolean;

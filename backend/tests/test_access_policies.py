@@ -136,9 +136,13 @@ def test_the_admin_cannot_choose_invalid_access(client, admin, new_account, poli
 
 # ── every route ─────────────────────────────────────────────────────────────
 PUBLIC = {("GET", "/"), ("GET", "/api/languages"), ("GET", "/health/models"), ("GET", "/api/health"),
-          ("POST", "/api/auth/register"), ("POST", "/api/auth/login")}
+          ("POST", "/api/auth/register"), ("POST", "/api/auth/login"),
+          ("POST", "/api/payments/razorpay/webhook")}            # no login: Razorpay's signature is the proof (test_rent_payments.py)
+# An ID that waits for its payment must still see and pay its own installments
+
 OWN_STATUS = {("GET", "/api/auth/me"), ("GET", "/api/rental/status"), ("POST", "/api/rental/request"), ("POST", "/api/jobs/{job_id}/cancel"),
-              ("POST", "/api/auth/change-password")}
+              ("POST", "/api/auth/change-password"), ("GET", "/api/rental/payments"),
+              ("POST", "/api/rental/installments/{inst_id}/pay"), ("POST", "/api/rental/payments/verify")}
 
 
 def _routes(m):
@@ -156,7 +160,7 @@ def test_a_waiting_account_is_refused_by_every_route_except_its_own_status(clien
         if (method, path) in PUBLIC | OWN_STATUS:
             continue
         url = path.replace("{doc_id}", "0" * 32).replace("{job_id}", "0" * 32).replace("{file_id}", "1").replace("{share_id}", "1")
-        for part in ("{annotation_id}", "{user_id}", "{req_id}", "{group_id}", "{task_id}", "{assignment_id}", "{item_id}"):
+        for part in ("{annotation_id}", "{user_id}", "{req_id}", "{group_id}", "{task_id}", "{assignment_id}", "{item_id}", "{inst_id}"):
             url = url.replace(part, "1")
         assert "{" not in url, f"unknown path parameter in {path}"
         assert client.request(method, url).status_code == 401, f"{method} {path} without a login"

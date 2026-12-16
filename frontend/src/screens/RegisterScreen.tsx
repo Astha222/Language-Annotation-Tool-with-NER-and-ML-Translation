@@ -138,7 +138,8 @@ export default function RegisterScreen({ onSwitchToLogin }: RegisterScreenProps)
         <Text style={{ fontSize: 12, color: '#6b5f8d', marginBottom: 12, lineHeight: 17 }}>
           {accountType === 'normal'
             ? 'You can use the tool as soon as you register, up to a daily limit. The administrator can give you tasks, change what your account can do or disable it. '
-            : 'Your account waits until the administrator approves your rented ID. Until then you can only see its status in My Access. '}
+            : 'Your account waits until the administrator approves your rented ID and sets its price (in one payment or installments). '
+              + 'Then you pay in My Access and the ID starts. Until then you can only see its status there. '}
           The administrator can see your account details, your activity (which features you use and when, text length, languages) and the work you save.
           By registering you agree to this.
         </Text>

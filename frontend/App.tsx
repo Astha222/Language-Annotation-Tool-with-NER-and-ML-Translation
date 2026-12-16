@@ -169,7 +169,7 @@ function AppInner() {
               : user.access_message}
           </Text>
           <TouchableOpacity style={styles.warningStripBtn} onPress={() => setActiveTab('rent')}>
-            <Text style={styles.warningStripBtnText}>My Access</Text>
+            <Text style={styles.warningStripBtnText}>{user.access_state === 'unpaid' ? 'Pay now' : 'My Access'}</Text>
           </TouchableOpacity>
         </View>
       ) : null}
@@ -179,7 +179,7 @@ function AppInner() {
         <View style={styles.warningStrip}>
           <Text style={styles.warningStripText}>{user.rent_warning}</Text>
           <TouchableOpacity style={styles.warningStripBtn} onPress={() => setActiveTab('rent')}>
-            <Text style={styles.warningStripBtnText}>Renew / View Plan</Text>
+            <Text style={styles.warningStripBtnText}>{user.rent_next_payment ? 'Pay / View Plan' : 'Renew / View Plan'}</Text>
           </TouchableOpacity>
         </View>
       ) : null}

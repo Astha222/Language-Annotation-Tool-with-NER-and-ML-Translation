@@ -12,8 +12,12 @@ import AdminGroups from '../components/AdminGroups';
 import AdminFiles from '../components/AdminFiles';
 import AdminTasks from '../components/AdminTasks';
 import AdminSharedWork from '../components/AdminSharedWork';
+import AdminPayments from '../components/AdminPayments';
+import InstallmentPlanner, { PlanState, newPlan, planPayload } from '../components/InstallmentPlanner';
+import { Installment, installmentLabel, istDate, rupee } from '../components/RentPayments';
+import { NextPayment } from '../context/AuthContext';
 
-type AdminTab = 'users' | 'groups' | 'files' | 'tasks' | 'sharedwork' | 'requests' | 'logs' | 'annotations';
+type AdminTab = 'users' | 'groups' | 'files' | 'tasks' | 'sharedwork' | 'requests' | 'payments' | 'logs' | 'annotations';
 
 interface OverviewStats {
   total_users: number;
@@ -28,6 +32,7 @@ interface OverviewStats {
   accounts_waiting: number;
   revenue_paid: number;
   revenue_unpaid: number;
+  rented_unpaid: number;          // rented IDs closed until an installment is paid
   pending_rent_requests: number;
   total_annotations: number;
   annotations_pending_review: number;
@@ -63,6 +68,8 @@ interface AdminUser {
   portal_admin?: boolean;   // a co-admin (given by the owner)
   signup_type?: string;     // normal | rented (what the person chose when registering)
   pending_request?: RentReq | null;   // the ID rent request still waiting for an answer
+  rent_next_payment?: NextPayment | null;
+  installments?: Installment[];
 }
 
 interface RentReq {
@@ -104,6 +111,7 @@ const USER_FILTERS = [
   { key: 'rented',   label: 'Rented IDs' },
   { key: 'expiring', label: 'Expiring ≤3d' },
   { key: 'expired',  label: 'Expired' },
+  { key: 'payment',  label: 'Payment due' },
   { key: 'admins',   label: 'Admins' },
 ];
 
@@ -143,7 +151,7 @@ export default function AdminScreen() {
   const [cDays, setCDays] = useState('30');
   const [cPlan, setCPlan] = useState('Standard 30 Days');
   const [cAmount, setCAmount] = useState('499');
-  const [cPaid, setCPaid] = useState(true);
+  const [cPay, setCPay] = useState<PlanState>(newPlan());
   const [cMaxAnalyses, setCMaxAnalyses] = useState('100');
   const [cMaxChars, setCMaxChars] = useState('');
   const [cPolicy, setCPolicy] = useState('');
@@ -156,7 +164,7 @@ export default function AdminScreen() {
   const [rDays, setRDays] = useState('30');
   const [rPlan, setRPlan] = useState('Standard 30 Days');
   const [rAmount, setRAmount] = useState('499');
-  const [rPaid, setRPaid] = useState(true);
+  const [rPay, setRPay] = useState<PlanState>(newPlan());
   const [rMaxAnalyses, setRMaxAnalyses] = useState('');
   const [rMaxChars, setRMaxChars] = useState('');
   const [rResetUsage, setRResetUsage] = useState(false);
@@ -181,7 +189,7 @@ export default function AdminScreen() {
   const [dDecision, setDDecision] = useState<'approved' | 'rejected'>('approved');
   const [dDays, setDDays] = useState('30');
   const [dAmount, setDAmount] = useState('0');
-  const [dPaid, setDPaid] = useState(true);
+  const [dPay, setDPay] = useState<PlanState>(newPlan());
   const [dMaxAnalyses, setDMaxAnalyses] = useState('');
   const [dMaxChars, setDMaxChars] = useState('');
   const [dNote, setDNote] = useState('');
@@ -275,8 +283,7 @@ export default function AdminScreen() {
           is_rented: cIsRented,
           duration_days: parseInt(cDays, 10) || 30,
           plan_name: cPlan.trim() || `${cDays} Days`,
-          rent_amount: parseFloat(cAmount) || 0,
-          rent_paid: cPaid,
+          ...planPayload(cAmount, cPay),
           rent_max_analyses: cMaxAnalyses.trim() ? parseInt(cMaxAnalyses, 10) : null,
           rent_max_chars: cMaxChars.trim() ? parseInt(cMaxChars, 10) : null,
           access_policy: cPolicy || 'none',
@@ -359,7 +366,7 @@ export default function AdminScreen() {
     setRDays('30');
     setRPlan(u.rent_plan_name || 'Standard 30 Days');
     setRAmount(String(u.rent_amount ?? 499));
-    setRPaid(u.is_rented ? u.rent_paid : true);
+    setRPay(newPlan());
     setRMaxAnalyses(u.rent_max_analyses ? String(u.rent_max_analyses) : '100');
     setRMaxChars(u.rent_max_chars ? String(u.rent_max_chars) : '');
     setRResetUsage(false);
@@ -396,8 +403,7 @@ export default function AdminScreen() {
           duration_days: parseInt(rDays, 10) || 30,
           mode: rMode,
           plan_name: rPlan.trim() || `${rDays} Days`,
-          rent_amount: parseFloat(rAmount) || 0,
-          rent_paid: rPaid,
+          ...planPayload(rAmount, rPay),
           rent_max_analyses: rMaxAnalyses.trim() ? parseInt(rMaxAnalyses, 10) : 0,
           rent_max_chars: rMaxChars.trim() ? parseInt(rMaxChars, 10) : 0,
           reset_usage: rResetUsage,
@@ -440,7 +446,7 @@ export default function AdminScreen() {
     setDDecision(decision);
     setDDays(String(r.requested_days));
     setDAmount(String(r.offered_amount));
-    setDPaid(true);
+    setDPay(newPlan());
     setDMaxAnalyses(r.requested_max_analyses ? String(r.requested_max_analyses) : '100');
     setDMaxChars(r.requested_max_chars ? String(r.requested_max_chars) : '');
     setDNote('');
@@ -457,8 +463,7 @@ export default function AdminScreen() {
         {
           decision: dDecision,
           duration_days: parseInt(dDays, 10) || decideTarget.requested_days,
-          rent_amount: parseFloat(dAmount) || 0,
-          rent_paid: dPaid,
+          ...planPayload(dAmount, dPay),
           rent_max_analyses: dMaxAnalyses.trim() ? parseInt(dMaxAnalyses, 10) : 0,
           rent_max_chars: dMaxChars.trim() ? parseInt(dMaxChars, 10) : 0,
           admin_note: dNote.trim() || null,
@@ -512,7 +517,7 @@ export default function AdminScreen() {
               <Text style={styles.kpiLabel}>Rented IDs</Text>
               <Text style={[styles.kpiValue, { color: '#7c3aed' }]}>{overview.rented_active}</Text>
               <Text style={styles.kpiSub}>
-                {overview.rented_expiring_soon} expiring ≤3d · {overview.rented_expired} expired · {overview.rented_revoked} revoked
+                {overview.rented_unpaid ? `${overview.rented_unpaid} waiting for payment · ` : ''}{overview.rented_expiring_soon} expiring ≤3d · {overview.rented_expired} expired · {overview.rented_revoked} revoked
               </Text>
             </View>
             <View style={styles.kpiCard}>
@@ -559,6 +564,11 @@ export default function AdminScreen() {
               Rent Requests {overview?.pending_rent_requests ? `(${overview.pending_rent_requests})` : ''}
             </Text>
           </TouchableOpacity>
+          <TouchableOpacity style={[styles.tabBtn, tab === 'payments' && styles.tabBtnActive]} onPress={() => setTab('payments')}>
+            <Text style={[styles.tabBtnText, tab === 'payments' && styles.tabBtnTextActive]}>
+              Payments {overview?.rented_unpaid ? `(${overview.rented_unpaid} waiting)` : ''}
+            </Text>
+          </TouchableOpacity>
           <TouchableOpacity style={[styles.tabBtn, tab === 'logs' && styles.tabBtnActive]} onPress={() => setTab('logs')}>
             <Text style={[styles.tabBtnText, tab === 'logs' && styles.tabBtnTextActive]}>Rental Logs</Text>
           </TouchableOpacity>
@@ -574,6 +584,7 @@ export default function AdminScreen() {
         {tab === 'groups' ? <AdminGroups key={version} token={token} showToast={showToast} /> : null}
         {tab === 'files' ? <AdminFiles key={version} token={token} showToast={showToast} /> : null}
         {tab === 'tasks' ? <AdminTasks key={version} token={token} showToast={showToast} onShared={(id) => { setSharedOpen(id); setTab('sharedwork'); }} /> : null}
+        {tab === 'payments' ? <AdminPayments key={version} token={token} showToast={showToast} onChanged={loadAll} /> : null}
         {tab === 'sharedwork' ? <AdminSharedWork key={version} token={token} showToast={showToast} openId={sharedOpen} /> : null}
 
         {/* ONE USER'S DETAILS */}
@@ -604,7 +615,7 @@ export default function AdminScreen() {
               />
               <TouchableOpacity
                 style={styles.generateBtn}
-                onPress={() => { setCIsRented(true); setShowCreateModal(true); }}
+                onPress={() => { setCIsRented(true); setCPay(newPlan()); setShowCreateModal(true); }}
               >
                 <Text style={styles.generateBtnText}>+ Generate Rental ID / User</Text>
               </TouchableOpacity>
@@ -666,7 +677,7 @@ export default function AdminScreen() {
                             {u.is_rented ? (
                               <View style={[styles.badge, u.rent_status === 'active' ? (expiringSoon ? styles.badgeAmber : styles.badgeViolet) : styles.badgePink]}>
                                 <Text style={[styles.badgeText, u.rent_status === 'active' ? (expiringSoon ? styles.textAmber : styles.textViolet) : styles.textPink]}>
-                                  RENTED · {u.rent_status.toUpperCase()}
+                                  RENTED · {u.rent_status === 'unpaid' ? 'PAYMENT DUE' : u.rent_status.toUpperCase()}
                                 </Text>
                               </View>
                             ) : null}
@@ -699,6 +710,16 @@ export default function AdminScreen() {
                           Usage: {u.rent_used_analyses}{u.rent_max_analyses ? `/${u.rent_max_analyses}` : ''} analyses ·{' '}
                           {u.rent_used_chars.toLocaleString()}{u.rent_max_chars ? `/${u.rent_max_chars.toLocaleString()}` : ''} chars
                         </Text>
+                        {u.installments && u.installments.length ? (() => {
+                          const cur = u.installments.filter((i) => i.plan_no === u.installments![0].plan_no);
+                          const n = u.rent_next_payment;
+                          return (
+                            <Text style={[styles.rentInfoText, n?.blocking ? { color: '#be185d' } : null]}>
+                              {`Payments: ${cur.filter((i) => i.status === 'paid').length}/${cur.length} paid`}
+                              {n ? ` · next ${installmentLabel(n)} ${rupee(n.amount)} ${n.blocking ? '(ID waiting for it)' : n.overdue ? `overdue since ${istDate(n.due_at)}` : `due ${istDate(n.due_at)}`}` : ' · nothing due'}
+                            </Text>
+                          );
+                        })() : null}
                       </View>
                     ) : null}
 
@@ -732,7 +753,7 @@ export default function AdminScreen() {
                         <>
                           <TouchableOpacity style={u.rent_paid ? styles.actGreen : styles.actAmber} onPress={() => handleTogglePaid(u)}>
                             <Text style={u.rent_paid ? styles.actGreenText : styles.actAmberText}>
-                              {u.rent_paid ? '✓ Paid' : 'Mark Paid'}
+                              {u.rent_paid ? '✓ Paid' : u.rent_next_payment ? 'Mark all paid' : 'Mark Paid'}
                             </Text>
                           </TouchableOpacity>
                           {u.rent_status !== 'revoked' ? (
@@ -951,9 +972,7 @@ export default function AdminScreen() {
                       <TextInput style={styles.mInput} value={cMaxChars} onChangeText={setCMaxChars} placeholder="Unlimited" keyboardType="numeric" />
                     </View>
                   </View>
-                  <TouchableOpacity style={[styles.paidToggle, cPaid ? styles.actGreen : styles.actAmber]} onPress={() => setCPaid(!cPaid)}>
-                    <Text style={cPaid ? styles.actGreenText : styles.actAmberText}>Payment Status: {cPaid ? 'PAID ✓' : 'UNPAID'}</Text>
-                  </TouchableOpacity>
+                  <InstallmentPlanner total={cAmount} onTotal={setCAmount} days={cDays} plan={cPay} onPlan={setCPay} />
                 </>
               )}
 
@@ -1048,10 +1067,11 @@ export default function AdminScreen() {
                 </View>
               </View>
 
+              <InstallmentPlanner total={rAmount} onTotal={setRAmount} days={rDays} plan={rPay} onPlan={setRPay} />
+              {rMode === 'extend' && rentTarget.is_rented && rentTarget.rent_status === 'active' && !rPay.paid ? (
+                <Text style={styles.requestSame}>Extension: the first payment is due when the current period ends, so the ID keeps working until then.</Text>
+              ) : null}
               <View style={styles.twoInputRow}>
-                <TouchableOpacity style={[styles.paidToggle, { flex: 1 }, rPaid ? styles.actGreen : styles.actAmber]} onPress={() => setRPaid(!rPaid)}>
-                  <Text style={rPaid ? styles.actGreenText : styles.actAmberText}>{rPaid ? 'Paid ✓' : 'Unpaid'}</Text>
-                </TouchableOpacity>
                 <TouchableOpacity style={[styles.paidToggle, { flex: 1 }, rResetUsage ? styles.actViolet : styles.actGhost]} onPress={() => setRResetUsage(!rResetUsage)}>
                   <Text style={rResetUsage ? styles.actVioletText : styles.actGhostText}>{rResetUsage ? 'Reset Usage ✓' : 'Keep Usage'}</Text>
                 </TouchableOpacity>
@@ -1135,6 +1155,7 @@ export default function AdminScreen() {
       {/* MODAL: DECIDE RENT REQUEST */}
       {decideTarget ? (
         <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={styles.modalScroll} style={{ width: '100%' }}>
           <View style={styles.modal}>
             <Text style={styles.modalTitle}>
               {dDecision === 'approved' ? 'Approve' : 'Reject'} Request #{decideTarget.id} (@{decideTarget.username})
@@ -1164,9 +1185,7 @@ export default function AdminScreen() {
                     <TextInput style={styles.mInput} value={dMaxChars} onChangeText={setDMaxChars} placeholder="Unlimited" keyboardType="numeric" />
                   </View>
                 </View>
-                <TouchableOpacity style={[styles.paidToggle, dPaid ? styles.actGreen : styles.actAmber]} onPress={() => setDPaid(!dPaid)}>
-                  <Text style={dPaid ? styles.actGreenText : styles.actAmberText}>Payment: {dPaid ? 'PAID ✓' : 'UNPAID'}</Text>
-                </TouchableOpacity>
+                <InstallmentPlanner total={dAmount} onTotal={setDAmount} days={dDays} plan={dPay} onPlan={setDPay} />
               </>
             ) : null}
             <Text style={styles.mLabel}>Admin Note (optional)</Text>
@@ -1184,6 +1203,7 @@ export default function AdminScreen() {
               </TouchableOpacity>
             </View>
           </View>
+          </ScrollView>
         </View>
       ) : null}
     </View>
